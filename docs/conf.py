@@ -1,13 +1,18 @@
-"""Sphinx configuration for submission-checker docs."""
+"""Sphinx configuration for the endpoints-submission-cli docs."""
 
 import sys
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-project = "submission-checker"
+project = "endpoints-submission-cli"
 author = "MLCommons"
-release = "0.1.0"
+try:
+    release = _pkg_version("endpoints-submission-cli")
+except PackageNotFoundError:
+    release = "unknown"
 
 extensions = [
     "sphinx.ext.autodoc",

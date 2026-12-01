@@ -1,7 +1,11 @@
-Submission Checker
-==================
+endpoints-submission-cli
+========================
 
-CLI tool for validating MLPerf benchmark submissions.
+Python API reference for the ``endpoints-submission-cli`` package. It holds three
+packages: ``endpoints_submission_cli`` (the CLI and its PRISM API client),
+``submission_checker`` (the rules §9.1 automated checks) and ``submission_reviewer``
+(hints for the §9.2 manual review). Usage docs are the Markdown files under
+``docs/endpoints-cli/``.
 
 .. toctree::
    :maxdepth: 2
@@ -14,11 +18,16 @@ Quickstart
 
 Install::
 
-   uv pip install -e ".[dev,docs]"
+   pip install endpoints-submission-cli
 
-Run against a submission directory::
+Check a submission directory::
 
-   submission-checker check /path/to/submission
+   endpoints-submission-cli check-submission /path/to/<organization>/<submission_id>
+
+Build these docs (as CI does)::
+
+   uv sync --extra docs
+   uv run sphinx-build -W docs docs/_build/html
 
 Indices and tables
 ------------------
