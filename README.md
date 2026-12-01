@@ -1,9 +1,24 @@
 # MLCommons Endpoints Submission Tools
 
-A Python package with two tools for managing MLPerf Endpoints benchmark submissions:
+A Python package for managing MLPerf Endpoints benchmark submissions. It installs three commands:
 
-- **`endpoints-submission-cli`** — registers benchmark runs, assembles submission packages, runs compliance checks, and opens GitHub pull requests via the PRISM API.
-- **`submission-checker`** — validates a submission folder against the §9.1 automated compliance rules before or after upload.
+- **`endpoints-submission-cli`** — registers benchmark runs, assembles submission bundles,
+  runs the compliance checks, and uploads submissions through the PRISM API.
+  `endpoints-submission-cli check-submission` validates a submission folder against the
+  §9.1 automated checks, before or after upload (see [Submission checker](#submission-checker)).
+- **`endpoints-submission-mcp`** — an MCP server that exposes the CLI's commands as tools
+  (see [Using with Claude](#using-with-claude)).
+- **`endpoints-submission-reviewer`** — §9.2 review hints for a submission
+  (see [Submission reviewer](docs/endpoints-cli/reference/submission-reviewer.md)).
+
+Full usage docs are in [docs/endpoints-cli/](docs/endpoints-cli/README.md).
+
+Related repositories: the PRISM API the CLI calls
+([mlperf-endpoints-api](https://github.com/mlcommons/mlperf-endpoints-api)), the lifecycle
+manager that moves submissions through review
+([endpoints-lifecycle-manager](https://github.com/mlcommons/endpoints-lifecycle-manager)),
+and the rules the checker enforces
+([endpoints_policies](https://github.com/mlcommons/endpoints_policies)).
 
 ---
 
@@ -34,11 +49,12 @@ uv sync --extra dev
 ## Requirements
 
 - Python 3.10 or later
-- [`gh` CLI](https://cli.github.com/) — required for creating, updating, and withdrawing submissions
 
 ## Authentication
 
-Every command requires a PRISM API token in `mlc_…` format. Supply it as an env var or pass `--token` per command:
+Commands that call the PRISM API need a token in `mlc_…` format. `check-submission`,
+`install-skill` and `runs create --dry-run` do not. Supply it as an env var or pass
+`--token` per command:
 
 ```bash
 # Persistent (add to shell profile)
@@ -53,6 +69,9 @@ endpoints-submission-cli runs list --token mlc_your_token_here
 | Environment variable | Default | Description |
 |---|---|---|
 | `PRISM_USER_API_TOKEN` | — | API key. Required unless `--token` is passed. |
+| `MLPERF_API_BASE_URL` | production API | PRISM API base URL. Override only for testing. |
+| `MLPERF_ENDPOINTS_SEED_SETS` | bundled file | Seed-set file for the checker (see [Seed binding](#seed-binding-submission-rules-46)). Read by every command that runs it: `check-submission`, `submissions create`, `update` and `remove-run`. |
+| `MLPERF_ENDPOINTS_APPROVED_DRAFTERS` | bundled file | Approved-drafter list for the checker (see [Speculative decoding](#speculative-decoding-294)). Read by the same commands. |
 
 Add to your shell profile for a persistent setup:
 
@@ -71,9 +90,10 @@ endpoints-submission-cli runs create --path /results/llama3_h100_c4
 # → Run created: d5d9873e-5eca-4f8d-a487-4be1cb8b440c
 RUN_ID=d5d9873e-5eca-4f8d-a487-4be1cb8b440c
 
-# 3. Create a submission (assembles, checks, uploads, hands to review)
+# 3. Create a submission (assembles, checks, uploads; the lifecycle manager starts review)
 endpoints-submission-cli submissions create \
   --division standardized \
+  --scenario cop \
   --availability available \
   --run-ids $RUN_ID
 # → Submission created: a1b2c3d4-…
@@ -85,39 +105,10 @@ endpoints-submission-cli submissions withdraw --submission-id $SUB_ID
 
 ### Adding shared `src/` and `docs/` content
 
-`src/` and `docs/` are shared across a whole submission (§8.1), and are normally
-assembled from each run folder's own `src/` and `documentation/`. Where the content
-lives outside the runs, pass it on the command line:
-
-```bash
-endpoints-submission-cli submissions create \
-  --division standardized --availability available --run-ids $RUN_ID \
-  --shared-src ./implementations \
-  --shared-docs ./disclosures
-```
-
-Both flags merge **contents**, so whatever shape the directory has is the shape the
-bundle gets:
-
-```
-./implementations/        →   src/
-├── trtllm/                   ├── trtllm/
-│   └── README.md             │   └── README.md
-└── vllm/                     └── vllm/
-    └── README.md                 └── README.md
-```
-
-Both are repeatable, and both are **additive**: whatever the run archives supply is
-still written, and the flags add to it. A file supplied by both a run and a flag is a
-build error unless the bytes are identical — silently taking either side would put a
-file in the bundle that neither source contains.
-
-Everything else is unchanged, which is worth knowing for two cases:
-
-- Every resulting `src/<implementation>/` must contain a `README.md` (§2.2.1),
-  including the ones a flag added.
-- Adding a second implementation makes `shared_src` ambiguous, so each `point.yaml`
-  must then declare which one produced it. The builder will not guess.
+`src/` and `docs/` are shared across a whole submission (§8.1) and are assembled from each
+run folder's `src/` and `documentation/`. For content outside the runs, pass
+`--shared-src DIR` or `--shared-docs DIR` to `submissions create`; see
+[Adding shared src/ and docs/ content](docs/endpoints-cli/usage/submissions.md#adding-shared-src-and-docs-content).
 
 ## Command reference
 
@@ -158,11 +149,12 @@ Claude Code's shell:
 ```bash
 endpoints-submission-cli install-skill            # ~/.claude/skills/mlperf-submissions/
 endpoints-submission-cli install-skill --project  # ./.claude/skills/ for this project only
+endpoints-submission-cli install-skill --dest DIR # DIR/mlperf-submissions/; not with --project
 ```
 
 The skill is versioned with the CLI. After upgrading, run `install-skill --force` to
 replace the installed copy with the matching version. Without `--force` it refuses to
-overwrite a copy you have edited.
+overwrite a copy that differs from this version's, including one you have edited.
 
 **MCP server.** For any MCP client, including ones without a shell. Every command is
 a tool:
@@ -191,37 +183,47 @@ claude mcp add mlperf -e PRISM_USER_API_TOKEN=mlc_... \
 ```
 
 Or install the extra yourself with `pip install 'endpoints-submission-cli[mcp]'` and
-run `endpoints-submission-mcp`, which serves over stdio. Each tool runs the installed
-CLI with `--json`, so it returns exactly what the CLI prints.
+run `endpoints-submission-mcp`, which serves over stdio. The `list_*`, `get_*`
+and `check_submission` tools run the installed CLI with `--json` and return what it prints.
+The other tools return the CLI's text output as `{"output": ...}`, with an `upgrade`
+field when the installed CLI is out of date.
 
 ---
 
-# submission-checker
+# Submission checker
 
-CLI tool for validating MLPerf Endpoints submissions against the §9.1 automated compliance checks.
+`endpoints-submission-cli check-submission` validates a submission folder against the
+§9.1 automated compliance checks. `submissions create` runs the same checks before it
+uploads.
 
 ## Usage
 
 ### Check a submission
 
 ```bash
-submission-checker check /path/to/submission
+endpoints-submission-cli check-submission /path/to/submission
 ```
 
-The path may be the submitting organisation's directory or a `<submission_id>/`
-directory below it; a submission root is the level holding `results/` and `docs/` (§8.1).
+The path may be a `<submission_id>/` directory (the level holding `results/` and
+`docs/`, §8.1) or the submitting organisation's directory above it. An organisation
+directory works only when exactly one directory below it holds `results/`; otherwise
+`required-dir` fails.
 
 **Options:**
 
 | Flag | Description |
 |------|-------------|
 | `--strict` | Treat warnings as errors (exit 1 on any warning) |
-| `--quiet` / `-q` | Suppress INFO-level passing checks |
-| `--output FILE` / `-o FILE` | Write full results as JSON to *FILE* |
-| `--seed-sets FILE` | Published seed sets to check against (§4.6). Defaults to the bundled set; also settable via `$MLPERF_ENDPOINTS_SEED_SETS`. |
-| `--approved-drafters FILE` | Published approved drafters (§2.9.4). Defaults to the bundled list; also settable via `$MLPERF_ENDPOINTS_APPROVED_DRAFTERS`. |
+| `--quiet` / `-q` | Hide INFO-level results |
+| `--json` / `-j` | Print the full report as JSON to stdout instead of the table |
+| `--output FILE` / `-o FILE` | Write the full report as JSON to *FILE* |
+| `--annotate` / `--no-annotate` | Emit GitHub Actions annotations and a job summary. Default: on when `$GITHUB_ACTIONS` is `true` |
 
-**Exit codes:** `0` = all checks passed, `1` = one or more errors (or warnings with `--strict`).
+The published seed sets (Submission Rules §4.6) and approved drafters (§2.9.4) default
+to the copies bundled with the package. To check against newer files, set
+`$MLPERF_ENDPOINTS_SEED_SETS` or `$MLPERF_ENDPOINTS_APPROVED_DRAFTERS` to their paths.
+
+**Exit codes:** `0` = passed, `1` = one or more errors (or warnings with `--strict`), `2` = usage error.
 
 ### Native client reports and disabled warmup
 
@@ -257,16 +259,6 @@ Zero concurrency is accepted only when all three duration/request values are
 zero. Such a declaration needs no warmup request logs. Active warmup still
 requires positive concurrency and retains the log-disclosure checks.
 
-### Show region boundaries
-
-```bash
-submission-checker regions --max-concurrency 1024 --min-concurrency 16
-```
-
-Prints the concurrency range for each region given a `(C_max, C_min)` pair, using the
-§5.5 reference algorithm. `--min-concurrency` defaults to 32; in a real submission
-`C_min` is derived from the lowest measurement point rather than declared (§5.4).
-
 ## Required Files in submission structure
 
 Layout as of `mlcommons/endpoints_policies` PR #119: there is no per-system file — every
@@ -276,7 +268,7 @@ Pareto point carries its own `system_desc.json`.
 <submitting_organization>/
 └── <submission_id>/
     ├── src/
-    │   └── <implementation>/         # §2.2.1 — README.md + endpoint interface code
+    │   └── <implementation>/         # §8.1 — README.md + endpoint interface code
     │       └── README.md
     ├── docs/                         # calibration, software disclosure, …
     └── results/
@@ -302,17 +294,18 @@ submission root (§9.1).
 
 | Rule | Spec | Description |
 |------|------|-------------|
-| `path-exists` | §1 | Submission root directory exists |
-| `required-dir` | §1 | `results/` and `docs/` present |
-| `src-dir` | §2.2.1 | `src/` present with at least one implementation directory |
-| `src-readme` | §2.2.1 | Each `src/<implementation>/` has a `README.md` |
-| `system-results-dir` | §1 | At least one `results/<system>/` directory exists |
-| `benchmark-model-dir` | §1 | At least one benchmark-model directory per system |
-| `point-dirs` | §1 | At least one `r<N>/` Pareto-point directory per model |
-| `measurement-points-present` | §1 | Every `r<N>/` carries a `point.yaml` |
+| `path-exists` | §8.1 | Submission root directory exists |
+| `required-dir` | §8.1 | `results/` and `docs/` present; names the v0.7 layout when it finds `pareto/` or `documentation/` |
+| `src-dir` | §8.1 | `src/` present with at least one implementation directory |
+| `src-readme` | §8.1 | Each `src/<implementation>/` has a `README.md` |
+| `system-results-dir` | §8.1 | At least one `results/<system>/` directory exists |
+| `benchmark-model-dir` | §8.1 | At least one benchmark-model directory per system |
+| `point-dirs` | §8.1 | At least one `r<N>/` Pareto-point directory per model |
+| `measurement-points-present` | §8.1 | Every `r<N>/` carries a `point.yaml` |
 | `config-file-present` | §8.1 | Every `r<N>/` carries a `config.yaml` that is a YAML mapping |
-| `point-dirname-concurrency` | §1 | `r<N>/` name matches the declared concurrency (warn) |
-| `result-summary-present` | §1 | `result_summary.json` exists for each point |
+| `point-dirname-concurrency` | §8.1 | `r<N>/` name matches the declared concurrency (warn) |
+| `result-summary-present` | §8.1 | `result_summary.json` exists for each point |
+| `point-rules-skipped` | §8.3 | A point whose `point.yaml` is missing or invalid skips the rules that read it (warn) |
 | `shared-path-resolution` | §9.1 | `shared_src` / `shared_docs` resolve under the submission root |
 
 ### System description (§8.2)
@@ -321,12 +314,12 @@ submission root (§9.1).
 |------|------|-------------|
 | `system-description-present` | §8.2 | Every point has a `system_desc.json` |
 | `system-description-valid` | §8.2 | It parses against the `SystemDescription` schema |
-| `system-description-consistency` | §8.5 | Every point of a frontier describes the same system (parallelism, `batch` and `config_summary` may vary by point) |
+| `system-description-consistency` | §8.5 | Every point of a frontier describes the same system (parallelism, `disaggregated`, `batch`, `tps_utilization`, `config_summary` and `config_summary_notes` may vary by point) |
 | `model-name-valid` | §3.2 | `point.yaml`'s `model_name` is exactly one of the round's supported models, spelled canonically |
-| `model-name-consistency` | §8.1 | It is exactly the results directory name |
-| `max-concurrency-declared` | §7 | `max_supported_concurrency` (C_max) present and > 32 |
-| `tps-utilization` | §8.2 | Equals `system_tps / max(system_tps)` over the point's own frontier |
-| `power-descriptor` | §4.5.2, App. E | `system_power.json` present per system and valid under Appendix E.7; optional for RDI and Serviced |
+| `model-name-consistency` | §8.1 | It is exactly the results directory name; warns when no point declares a name |
+| `max-concurrency-declared` | §5.4, §9.1 | Reports the declared `max_supported_concurrency` (C_max). A missing value fails `system-description-valid`; C_max ≤ 32 fails `region-computation` |
+| `tps-utilization` | §8.2 | Equals `system_tps / max(system_tps)` over the point's own frontier, within 0.1 |
+| `power-descriptor` | §4.5.2, App. E | `system_power.json` present per system and valid under Appendix E.7; optional for RDI and Serviced. `cooling` must match §8.2; a `system_node_ensemble_id` that `system_desc.json` does not describe is a warning |
 | `power-estimated` | §4.5.2, App. D | "MLC Estimated Power": an Appendix D value reaches the total (warn) |
 
 > The benchmark model name is read from **`point.yaml`** (§8.3), and from nowhere else.
@@ -337,7 +330,8 @@ submission root (§9.1).
 > `point-disclosure-complete` reports it.
 >
 > The name must be written in canonical form, which is also its directory name:
-> `llama3_1-8b`, `gpt-oss-120b` or `deepseek-r1`. The checker does not rewrite it, so
+> `llama3_1-8b`, `gpt-oss-120b`, `deepseek-r1`, `kimi-k3`, `qwen3_6-35b-a3b` or
+> `deepseek-v4_1-flash`. The checker does not rewrite it, so
 > `llama3.1-8b` fails `model-name-valid`, and the error names the spelling to use.
 
 `system_power.json` follows **Appendix E** (policies PR #126 at `0e83c26`): one entry per set of
@@ -426,8 +420,8 @@ dp_shortfall:
 | Rule | Spec | Description |
 |------|------|-------------|
 | `nodes-used` | §4.5.3, §8.3 | Each entry names exactly one node set, `1 ≤ nodes ≤ N_s`, and the declared nodes hold the accelerators the point's parallelism engages (more than needed is a warning) |
-| `maximal-engagement` | §4.5.3 | `DP = floor(A_provisioned / A_replica)`, or a matching `dp_shortfall` (warned for peer review). Disaggregated serving is left to peer review |
-| `metric-consistency-tps-per-kw` | §4.5.3 | Stored `system_tps_per_kw` matches `system_tps / point_power_kw` |
+| `maximal-engagement` | §4.5.3 | `DP = floor(A_provisioned / A_replica)`, or a matching `dp_shortfall` (warned for peer review). Disaggregated serving is left to peer review. Warns when no parallelism is declared, when accelerators per node are unknown, or when a `dp_shortfall` is declared but not needed |
+| `metric-consistency-tps-per-kw` | §4.5.3 | Stored `system_tps_per_kw`, where present, matches `system_tps / point_power_kw` |
 
 Choices the rules leave open, made here conservatively:
 
@@ -465,7 +459,7 @@ validation by the service or reviewers.
 
 | Rule | Spec | Description |
 |------|------|-------------|
-| `region-basis` | §5.4 | Reports whether `C_min` was derived or explicitly overridden |
+| `region-basis` | §5.4 | Reports whether `C_min` was derived or explicitly overridden; warns and skips the region checks when C_max cannot be read |
 | `c-min-override` | §5.4 | Override is a consistent integer in 1–32 matching a submitted point |
 | `region-computation` | §5.5 | `(C_max, C_min)` is a valid input to the reference algorithm |
 | `concurrency-in-range` | §9.1 | Each concurrency falls in a valid region, margin included |
@@ -480,7 +474,7 @@ validation by the service or reviewers.
 | `high-concurrency-coverage` | §9.1 | At least one point in the High Concurrency region |
 | `point-count` | §5.3 | 7–32 measurement points; 8 with a dedicated Offline run; 7 for an agentic benchmark |
 | `benchmark-type-consistency` | §6.1, §8.5 | Every point on a frontier declares the same `load_pattern`, since one frontier is one benchmark |
-| `point-cap` | §2, §8 | Point count does not exceed 32 |
+| `point-cap` | §5.6 | Point count does not exceed 32 |
 
 ### Measurement points (§8.3, §6)
 
@@ -490,27 +484,27 @@ validation by the service or reviewers.
 | `point-disclosure-complete` | §8.3 | Every required §8.3 disclosure field is present |
 | `load-pattern` | §6.1 | `load_pattern` is `concurrency` or `agentic_inference`, with a positive level |
 | `streaming-config` | §6.5 | Reports client IPC chunk forwarding; either flag value is accepted and neither proves server streaming |
-| `point-duration` | §6.2 | Steady-state window's issue-time span meets the minimum for the point's concurrency, independent of region and `c_min_override`: 600 s at concurrency 1–32, otherwise 1,200 s, or 2,400 s for agentic (warn) |
+| `point-duration` | §6.2 | Steady-state window's issue-time span (the whole run when the point reports no window) meets the minimum for the point's concurrency, independent of region and `c_min_override`: 600 s at concurrency 1–32, otherwise 1,200 s, or 2,400 s for agentic (warn) |
 | `steady-state-valid` | §4.4 | `status`, `verdict` and gating `state` use the spec's vocabulary |
 | `steady-state-consistency` | §4.4 | The reported status agrees with the window it describes |
-| `steady-state-basis` | §4.4 | Which basis supplies the official result; flags fallbacks and drift (warn) |
-| `min-query-count` | §6.4 | `n_samples_completed` meets the dataset minimum |
+| `steady-state-basis` | §4.4 | Which basis supplies the official result; flags a missing `steady_state` block, fallbacks and drift (warn) |
+| `min-query-count` | §6.4 | `n_samples_completed` meets the full dataset size, for the ten datasets the checker lists; other datasets, including the agentic ones, are not checked |
 | `warmup-present` | §6.3.3 | Warmup declaration present; concurrency zero is valid only with zero duration and request counts |
 | `warmup-logs-retained` | §6.3.2 | Warmup log retention declared when warmup was performed (warn) |
-| `warmup-salt` | §6.3.3 | Warns when the warmup salt is enabled |
+| `warmup-salt` | §6.3.1 | Warns when the warmup salt is enabled |
 | `config-consistency-dataset` | §9.1 | All points use the same dataset |
 | `config-consistency-model` | §9.1 | All points declare the same `model_name` |
 
-### Seed binding (§4.6)
+### Seed binding (Submission Rules §4.6)
 
 | Rule | Spec | Description |
 |------|------|-------------|
 | `seed-set-consistency` | §9.1 | Every point records the same seed set |
 | `seed-set-membership` | §9.1 | The bound set is one MLCommons published |
-| `seed-runtime-match` | §2.1.1 | The RNG seeds equal the bound set's values |
-| `target-cohort` | §4.6 | `target_cohort` matches `YYYY-MM-C0` / `YYYY-MM-C1` |
-| `seed-set-adoption` | §4.6 | `target_cohort` falls inside the set's four-cohort adoption window |
-| `seed-set-registry` | §4.6 | Warns when the seed-set file itself cannot be read |
+| `seed-runtime-match` | §2.1.1 | The RNG seeds equal the bound set's values; warns on the v0.7 seed names |
+| `target-cohort` | Submission Rules §4.6 | `target_cohort` matches `YYYY-MM-C0` / `YYYY-MM-C1` |
+| `seed-set-adoption` | Submission Rules §4.6 | `target_cohort` falls inside the set's four-cohort adoption window |
+| `seed-set-registry` | Submission Rules §4.6 | Warns when the seed-set file itself cannot be read |
 
 ### Speculative decoding (§2.9.4)
 
@@ -529,8 +523,8 @@ DeepSeek-R1 checkpoints and the GPT-OSS-120B EAGLE3 head, carried over from lega
 submissions. Each is weight-identified by its Hugging Face revision
 (`weight_checksum: git-sha1:<revision>`), which a point's `speculative_decoding` block must
 declare to match. A benchmark with no entry has no approved drafter, so speculative
-decoding stays disallowed for it (§2.9.4). Point `--approved-drafters FILE` or
-`$MLPERF_ENDPOINTS_APPROVED_DRAFTERS` at a newer published list.
+decoding stays disallowed for it (§2.9.4). Point `$MLPERF_ENDPOINTS_APPROVED_DRAFTERS`
+at a newer published list.
 
 All six initial drafter approvals are recorded against `2026-09-C1`: the reference
 README published them on 2026-09-10 (endpoints#494) and 2026-09-30 (endpoints#519), before
@@ -544,37 +538,37 @@ Approval cohorts are recorded per drafter, so future additions can carry later
 cohorts in the same registry.
 
 The published sets ship as data (`src/submission_checker/data/seed_sets.yaml`), mirrored
-from the policies repo's `seedset.yaml`. Each set lists its own `cohorts:`, the §4.6
-four-cohort adoption window starting at the cohort it was published for. Older sets stay
-in the file so a submission remains bound to its set. A set without that list gets the
+from the policies repo's `seedset.yaml`. Each set lists its own `cohorts:`, the
+Submission Rules §4.6 four-cohort adoption window starting at the cohort it was published
+for. Older sets stay in the file so a submission remains bound to its set. A set without that list gets the
 window derived from the file's `cohort-id`, which names the newest set's cohort. Point
-`--seed-sets FILE` or `$MLPERF_ENDPOINTS_SEED_SETS` at a newer file to check against a
-set published after this release.
+`$MLPERF_ENDPOINTS_SEED_SETS` at a newer file to check against a set published after
+this release.
 
-### Metrics (§9.1, §14)
+### Metrics (§9.1, §4.1)
 
 | Rule | Spec | Description |
 |------|------|-------------|
 | `result-file-valid` | §8.3 | `result_summary.json` parses against `PointSummary` |
-| `metric-consistency-duration` | §14 | `duration_ns` > 0 |
-| `metric-consistency-accounting` | §14 | `completed + failed == issued` |
-| `metric-consistency-output-tokens` | §14 | `total_output_tokens` ≥ 0 |
+| `metric-consistency-duration` | §9.1 | `duration_ns` > 0 |
+| `metric-consistency-accounting` | §9.1 | `completed + failed == issued`; skipped when `n_samples_issued` is 0 |
+| `metric-consistency-output-tokens` | §9.1 | `total_output_tokens` ≥ 0 |
 | `metric-consistency-system-tps` | §9.1 | Stored `system_tps` matches the derived value |
 | `metric-consistency-tpot-p90` | §9.1 | Reported TPOT P90 present, finite, strictly positive; a dedicated Offline run is exempt (§5.7.1, §6.5) |
 | `metric-consistency-tps-per-user` | §9.1 | Stored `tps_per_user` matches `1000 / tpot_p90_ms`; not applied to a dedicated Offline run |
-| `metric-consistency-tps-per-kw` | §4.5.3 | Stored `system_tps_per_kw` matches `system_tps / point_power_kw` — see [per-point normalisation](#per-point-normalisation-453) |
+| `metric-consistency-tps-per-kw` | §4.5.3 | Stored `system_tps_per_kw`, where present, matches `system_tps / point_power_kw` — see [per-point normalisation](#per-point-normalisation-453) |
 | `agentic-metric-consistency` | §4.1 | `e2e_avg_interactivity` is derivable from its reported inputs: the per-turn sums, or the client's `output_sequence_lengths.total / (latency.total / 1e9)` when no sample failed (latency is in nanoseconds) |
 
-### Accuracy (§15)
+### Accuracy (§4.3, §6.6)
 
 | Rule | Spec | Description |
 |------|------|-------------|
-| `accuracy-present` | §15 | At least one model in the submission carries accuracy results |
+| `accuracy-present` | §6.6 | At least one model in the submission carries accuracy results |
 | `accuracy-coverage` | §4.3, §5.3 | Exactly one accuracy result in each of the four mandatory bands, plus the Offline point (N=5; N=4 for an agentic benchmark, which has none). A result at any other point is an error, and one result cannot fill two bands |
-| `accuracy-valid` | §15 | `accuracy_results.json` parses correctly |
-| `accuracy-sample-count` | §15 | Issued sample count meets the model's minimum |
-| `accuracy-gate` | §15 | Score meets the benchmark quality target |
-| `agentic-accuracy` | §3.2 | The agentic model is one the reference implementation publishes thresholds for, and they are not TBD |
+| `accuracy-valid` | §6.6 | `accuracy_results.json` parses correctly, with at most one `dataset_type: performance` entry |
+| `accuracy-sample-count` | §4.3 | Issued sample count meets the model's minimum (from MLPerf Inference v6.0) |
+| `accuracy-gate` | §4.3 | Score meets the benchmark quality target (MLPerf Inference v6.0 targets). A null, incomplete or non-finite score is an error; a model with no targets, or an unnamed scalar score, is a warning |
+| `agentic-accuracy` | §3.2 | The agentic model is one the reference implementation publishes thresholds for, and they are not TBD; otherwise a warning, and the agentic gates do not run |
 | `agentic-accuracy-inline` | §4.3 | Inline accuracy clears the model's floor at **every** point |
 | `agentic-accuracy-swebench` | §4.3 | The **mean** of the N SWE-bench results clears the model's floor; individual results need not |
 | `agentic-osl-range` | §4.3 | Full-run OSL per-turn mean falls inside the model's range |
@@ -582,7 +576,7 @@ set published after this release.
 ### Agentic benchmarks
 
 §5.3, §5.7 and §9.1 apply differently to agentic benchmarks: the point minimum is 7
-rather than 8, accuracy is required at 4 points rather than 5, and an agentic
+(as for a single-turn frontier that elects its C_max point as Offline) rather than 8, accuracy is required at 4 points rather than 5, and an agentic
 submission "neither requires nor may include" an Offline point (§5.7).
 
 §8.3 has no field naming the benchmark type. The checker reads it from §6.1's load
@@ -615,7 +609,7 @@ using the same assignment for coverage and the multi-turn mean. The exception is
 §5.7.2's elected `C_max` point, which counts once as its region point and once as the
 Offline result. The gates below then judge every result present.
 
-Accuracy is gated differently too. §15's gate folds every dataset of a point into one
+Accuracy is gated differently too. §4.3's single-turn gate folds every dataset of a point into one
 sample-weighted score per metric; the agentic benchmarks gate three quantities that do
 not reduce that way, so for a recognised agentic model it stands down in favour of the
 three rules above:
@@ -632,8 +626,8 @@ The OSL field is resolved explicitly and never falls back to the windowed
 Thresholds come from the reference implementation's Agentic Inference example, which
 §3.2 makes the authority. All three agentic models — Kimi K3 (`kimi-k3`),
 Qwen3.6-35B-A3B (`qwen3_6-35b-a3b`) and DeepSeek-V4.1-Flash (`deepseek-v4_1-flash`) —
-have published thresholds. A recognised model whose thresholds are TBD there would be
-reported as ungateable rather than passed silently.
+have published thresholds. A recognised model whose thresholds are TBD there would get
+a warning and no gating, rather than a pass.
 
 Both agentic scorers report a fraction in [0, 1], which is always rescaled to a
 percentage; a value outside that range is an error, never read as a percentage already.
@@ -644,7 +638,9 @@ is left out, and a band with several results is averaged into one value, with a 
 ## Programmatic API
 
 ```python
-from submission_checker import SubmissionChecker, Report
+from pathlib import Path
+
+from submission_checker import SubmissionChecker
 
 checker = SubmissionChecker(Path("/submissions/acme_corp"))
 report = checker.run()
@@ -656,15 +652,21 @@ else:
         print(f"[{result.rule}] {result.message}")
 ```
 
-The `Report` object also exposes `report.warnings` and serialises cleanly via `report.model_dump_json()`.
+The path may be a `<submission_id>/` directory or the organisation directory above a
+single submission. `SubmissionChecker` also takes `seed_sets_path` and
+`approved_drafters_path` to use files other than the bundled ones. The `Report` object
+also exposes `report.warnings` and serialises via `report.model_dump_json()`.
 
 ---
 
 ## Development
 
+To work from a source checkout:
+
 ```bash
-uv run pytest                          # run all tests
-uv run pytest --no-cov -x             # fast fail on first error
-uv run ruff check src/ tests/          # lint
-uv run ruff format src/ tests/         # auto-format
+uv sync --extra dev   # or: pip install -e ".[dev]"
+uv run pytest
 ```
+
+Development setup, CI checks, releasing, and updating the bundled `seed_sets.yaml` and
+`approved_drafters.yaml` are in [CONTRIBUTING.md](CONTRIBUTING.md).

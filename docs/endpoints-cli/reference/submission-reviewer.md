@@ -39,7 +39,7 @@ checklist.
 | System description | `system_description` | `system_desc.json` | Placeholders and links nobody can open; prose (`node_config`, notes) naming other accelerators or counts; `serving_framework` without matching `src/`; parallelism beyond the declared accelerators; `system_size` vs node types; `system_power.json` describing other hardware |
 | Cross-submission consistency | — | — | Manual: needs other submissions' results |
 | Division eligibility | `division` | `system_desc.json` | Division declared inconsistently; RDI division with a non-RDI status; Preview date outside the 180-day window, or no statement of what is not yet available; Serviced endpoint that is missing, private, not https or a preview tier, and missing pricing, rate-limit or ToS disclosure; placeholder `availability_url` |
-| Post-submission updates | `updates` | git history | Hardware, division or `C_max` changed; software stack changed; per-point metrics improved (Submission Rules §6.3 requires a justification) or regressed; run configuration changed; points added or removed; power descriptor changed; implementation code changed |
+| Post-submission updates | `updates` | git history | Hardware, division, `C_max` or `c_min_override` changed; software stack changed; per-point metrics improved (Submission Rules §6.3 requires a justification) or regressed; run configuration changed; points added or removed; power descriptor changed; implementation code changed |
 | Speculative decoding | `specdec_info` | `point.yaml` | What each point declares, and a drafter that differs between points. The approved-list match is §9.1's check. |
 
 Levels: 🔶 **attention**, unlikely in a genuine run; 🔹 **note**, unusual but often
@@ -48,12 +48,13 @@ explainable; ℹ️ **info**, context.
 ## Running it
 
 ```bash
-endpoints-submission-reviewer PATH [--format markdown|json] [-o FILE]
+endpoints-submission-reviewer [PATH] [--format markdown|json] [-o FILE]
     [--base-ref REV | --pr-base REV] [--logs-dir DIR] [--thresholds FILE]
 ```
 
 - `PATH` is a submission (`<submission_id>/`), its organization directory, or a checkout
-  holding `<org>/<submission_id>/`. Every submission found is reviewed.
+  holding `<org>/<submission_id>/`. It defaults to the current directory. Every
+  submission found is reviewed.
 - `--base-ref REV` compares the submission with its version at `REV` (the original
   submission).
 - `--pr-base REV` finds the original in a review PR instead; see below.
@@ -94,8 +95,11 @@ minutes after it. The original is the last commit of that run.
 - Author dates are used because a rebase keeps them but gives every commit the same
   committer date.
 - The `<id>` in the title must begin the name of the submission directory under review;
-  otherwise the original is reported as not found.
+  otherwise the original is not found.
 - If the commit titles are not the manager's, the PR's first commit is used.
+
+When the original is not found, the command prints a warning on stderr and compares the
+submission with the PR base commit instead.
 
 Commit titles, authors and dates can be written by anyone who can push to the branch.
 Those people can also change the workflow itself, so this is no defence against them.

@@ -84,24 +84,43 @@ are decimal strings — `"50.0"`, `"90.0"`, `"99.9"` — **not** `"50"` / `"90"`
 
 ## What the CLI needs that endpoints does NOT write
 
-`runs create` additionally requires **`system_desc.json`** in the run folder. This is
-not an endpoints artifact — the submitter authors it (org, system, model, dataset
-metadata, flat schema per rules §8.2) and drops it into `report_dir` before upload.
+The submitter authors these files and puts them in `report_dir` before `runs create`:
+
+| File | Needed | Content |
+|---|---|---|
+| `system_desc.json` | required | System description, flat schema per rules §8.2 |
+| `point.yaml` | required | Measurement point disclosure, rules §8.3 |
+| `system_power.json` | optional | Provisioned-power descriptor, rules §4.5.2. A Standardized submission needs one per system, and `submissions create` reads it only from the uploaded run archives (or `--system-power`). `runs create` warns when it is missing. |
+
+`runs create` fails if `system_desc.json`, `point.yaml`, `config.yaml` or
+`performance/result_summary.json` is missing.
+
+When it builds a submission, the CLI also picks up these optional entries from a run folder:
+`src/` and `documentation/` (merged into the submission's shared `src/` and `docs/`),
+`server_configs/`, `serving_config.json`, `results.json` and `mlperf-system-info-*.json`.
 
 ## Consumption by `runs create`
 
 | Payload field | Source |
 |---|---|
 | `system_info` | `system_desc.json` (submitter-authored) |
+| `point_config` | `point.yaml` (submitter-authored) |
+| `system_power` | `system_power.json` plus a computed `derived` block; omitted when the file is absent |
 | `config` | `config.yaml` |
 | `result_summary` | `performance/result_summary.json` |
-| `benchmark_version` | `result_summary.git_sha` |
+| `benchmark_version` | `result_summary.git_sha`, or `"unknown"` when absent |
 | `started_at` / `finished_at` | `result_summary.test_started_at` + `duration_ns` |
+| `cli_version` | the installed CLI version |
+| `expires_at`, `pinned`, `is_test` | the `--expires-at`, `--pinned` and `--test` flags, when given |
 
-`test_started_at` is **0** in current endpoints output, so the parser falls back to
-`now() - duration` for the time window. Everything else in the folder — including
-`accuracy/` and `events.jsonl` — reaches the server inside the uploaded archive
-rather than the JSON payload.
+`started_at` is `test_started_at` when that is a plausible Unix time (seconds,
+milliseconds, microseconds or nanoseconds, landing in 2020–2100). Otherwise, for example
+when it is 0, the parser uses `now() - duration`: the window length is right, but its
+position is the upload time, not the run time.
+
+Everything else in the folder, including `accuracy/` and `events.jsonl`, reaches the server
+inside the uploaded archive rather than the JSON payload. `events.jsonl` dominates the
+archive (46 MB of a 48 MB run folder above; roughly 3 MB compressed).
 
 This layout is the **only** one accepted. A flat folder with `result_summary.json` at
 the top level is rejected:
@@ -110,17 +129,16 @@ the top level is rejected:
 Run folder error: ... is missing required file(s): performance/result_summary.json
 ```
 
-Likewise, only `accuracy_results.json` has its `responses` list truncated before
-archiving; a legacy `results.json` is archived verbatim.
+In the run archive, only `accuracy_results.json` (at any depth) has its `responses` list
+truncated; every other file, including a `results.json`, is archived as is. If the folder
+has a `run_metadata.json`, its archived copy gets `run_date` set to the date of
+`started_at`.
 
-## Known gaps
+## From run archive to submission bundle
 
-* **`run_metadata.json` is never written by endpoints.** `build_archive(..., run_date=…)`
-  injects `run_date` into that file, so for an endpoints run folder the injection is a
-  silent no-op. The field only takes effect if the submitter authors the file.
-* **`test_started_at` is 0.** The real wall-clock start is not recorded in
-  `result_summary.json`, so `started_at` / `finished_at` are reconstructed as
-  `now() - duration_ns`. The window length is right; its absolute position is the
-  upload time, not the run time.
-* **`events.jsonl` dominates the archive.** 46 MB of a 48 MB run folder; it compresses
-  to roughly 3 MB, but a 600 s point will be far larger.
+`submissions create` builds the submission from the uploaded run archives, not from the
+local folder. Each concurrency becomes an `r<N>/` point directory (a performance run and
+an accuracy run at the same concurrency share one), laid out as shown under
+[`submissions create`](../usage/submissions.md#submissions-create). When bundling, the
+builder truncates `responses` in `results.json` and in `accuracy_results.json`.
+`events.jsonl`, `metrics/.ready` and `run_metadata.json` are not copied into the bundle.
