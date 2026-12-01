@@ -113,9 +113,10 @@ does not derive it from `config.yaml` and does not fill in missing disclosure fi
 whatever the harness emits is what gets submitted. The one exception is `shared_src` /
 `shared_docs`: when a run does not declare them, the bundle builder appends them, because
 `src/<implementation>/` does not exist until the bundle is assembled. A declared value is
-checked and never overwritten; one that does not resolve fails the build. A `point.yaml`
-in flow style or with several YAML documents cannot be appended to, so the builder
-rewrites it, which drops comments and key order, and warns.
+checked and never overwritten; one that does not resolve fails the build. `point.yaml`
+must be a single YAML mapping; `runs create` rejects anything else. One written in flow
+style cannot be appended to, so the builder rewrites it, which drops comments and key
+order, and warns.
 
 `config.yaml` is **required** beside `point.yaml` (§8.1). It is the configuration the
 harness actually ran — endpoints writes it to every `report_dir` — and is shipped in the

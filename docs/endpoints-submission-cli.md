@@ -607,8 +607,9 @@ run does not declare them, because their referent — `src/<implementation>/`, t
 of every run's `src/` folder — does not exist until the builder assembles the bundle, so
 no single run archive can name it. A value the run *does* declare is validated and never
 overwritten; one that does not resolve fails the build. The keys are appended to the
-file. A `point.yaml` in flow style or with several YAML documents cannot be appended to,
-so the builder rewrites it, which drops comments and key order, and warns.
+file. `point.yaml` must be a single YAML mapping; `runs create` rejects anything else.
+One written in flow style cannot be appended to, so the builder rewrites it, which drops
+comments and key order, and warns.
 
 v1.0 also rotates the RNG seeds (Submission Rules §4.6). v0.7 fixed every seed at 42; a
 v1.0 point names a published seed set and seeds `scheduler_rng_seed`,
