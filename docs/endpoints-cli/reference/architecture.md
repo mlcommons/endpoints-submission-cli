@@ -26,7 +26,7 @@ Paths are under `src/endpoints_submission_cli/`.
 | Module | Responsibility |
 |---|---|
 | `main.py` | Click group. Registers `runs`, `submissions`, `check-submission` and `install-skill`. `main()` calls `register_upgrade_notice()` before running the group. |
-| `_http.py` | All HTTP plumbing. Base URL from `MLPERF_API_BASE_URL` (default `https://endpointsapi.mlcommons.org`). Token from `--token` or `PRISM_USER_API_TOKEN`, sent as `X-API-Key`. Three timeout profiles. 401/403 → `AuthError`; 426 → `APIError` carrying the API's upgrade message; other 4xx/5xx and network errors → `APIError`. `_put_to_signed_url` streams a file to a signed URL with no auth header. |
+| `_http.py` | All HTTP plumbing. Base URL from `MLPERF_API_BASE_URL` (default: the production API). Token from `--token` or `PRISM_USER_API_TOKEN`, sent as `X-API-Key`. Three timeout profiles. 401/403 → `AuthError`; 426 → `APIError` carrying the API's upgrade message; other 4xx/5xx and network errors → `APIError`. `_put_to_signed_url` streams a file to a signed URL with no auth header. |
 | `_version.py` | Installed CLI version, sent as `cli_version`. |
 | `_version_check.py` | PyPI version check, upgrade notice and `REQUIRED_COMPONENTS`. See [Version check](#version-check). |
 | `exceptions.py` | Exception classes. See [Exception hierarchy](#exception-hierarchy). |

@@ -66,13 +66,13 @@ One more environment variable sets where the CLI talks to:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `MLPERF_API_BASE_URL` | `https://endpointsapi.mlcommons.org` | Base URL of the PRISM Submission API. Override only for testing, e.g. `http://localhost:8080`. |
+| `MLPERF_API_BASE_URL` | production API | Base URL of the PRISM Submission API. Override only for testing, e.g. `http://localhost:8080`. |
 
 Add these to your shell profile for persistent configuration:
 
 ```bash
 export PRISM_USER_API_TOKEN=mlc_your_token_here
-# Only to test against a local API; the default is https://endpointsapi.mlcommons.org
+# Only to test against a local API; the default is the production API
 # export MLPERF_API_BASE_URL=http://localhost:8080
 ```
 
@@ -451,7 +451,7 @@ run is not re-added.
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `PRISM_USER_API_TOKEN` | yes* | — | API key for the PRISM Submission API (`mlc_…`). Can be passed per-command with `--token` instead. |
-| `MLPERF_API_BASE_URL` | no | `https://endpointsapi.mlcommons.org` | Base URL of the PRISM Submission API. |
+| `MLPERF_API_BASE_URL` | no | production API | Base URL of the PRISM Submission API. |
 
 \* Required unless `--token` is passed.
 

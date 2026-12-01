@@ -69,7 +69,7 @@ endpoints-submission-cli runs list --token mlc_your_token_here
 | Environment variable | Default | Description |
 |---|---|---|
 | `PRISM_USER_API_TOKEN` | — | API key. Required unless `--token` is passed. |
-| `MLPERF_API_BASE_URL` | `https://endpointsapi.mlcommons.org` | PRISM API base URL. |
+| `MLPERF_API_BASE_URL` | production API | PRISM API base URL. Override only for testing. |
 | `MLPERF_ENDPOINTS_SEED_SETS` | bundled file | Seed-set file for the checker (see [Seed binding](#seed-binding-submission-rules-46)). Read by every command that runs it: `check-submission`, `submissions create`, `update` and `remove-run`. |
 | `MLPERF_ENDPOINTS_APPROVED_DRAFTERS` | bundled file | Approved-drafter list for the checker (see [Speculative decoding](#speculative-decoding-294)). Read by the same commands. |
 

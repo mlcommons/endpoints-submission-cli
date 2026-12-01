@@ -49,7 +49,7 @@ Every command that calls the API takes both the env var and the `--token` flag. 
 | Environment variable | Default | Description |
 |---|---|---|
 | `PRISM_USER_API_TOKEN` | — | API key. Required unless `--token` is passed. |
-| `MLPERF_API_BASE_URL` | `https://endpointsapi.mlcommons.org` | Base URL of the PRISM Submission API. Override only for dev/staging environments. |
+| `MLPERF_API_BASE_URL` | production API | Base URL of the PRISM Submission API. Override only for dev/staging environments. |
 
 Add to your shell profile for a persistent setup:
 

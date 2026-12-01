@@ -92,7 +92,7 @@ All API calls send the token as the `X-API-Key` request header. The token is res
 
 A missing token raises `AuthError` and the CLI exits with code 1 before any API call is made.
 
-The base URL is `MLPERF_API_BASE_URL`, default `https://endpointsapi.mlcommons.org`.
+The base URL is `MLPERF_API_BASE_URL`, default the production API.
 
 ---
 
