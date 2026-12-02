@@ -32,6 +32,13 @@ _PR155_SET_B = {
     "model_seed": 2538075066783666738,
 }
 
+#: Set C, published for cohort 2026-12-C0 in `endpoints_policies` PR #172.
+_PR172_SET_C = {
+    "scheduler_rng_seed": 15102648704164468186,
+    "sample_index_rng_seed": 5702721951642215692,
+    "model_seed": 2000445130449863912,
+}
+
 
 def _write_registry(path: Path, entries: list[dict]) -> Path:
     path.write_text(yaml.safe_dump({"seed_sets": entries}))
@@ -47,9 +54,13 @@ class TestBundledRegistry:
         seed_set = load_seed_sets()["B"]
         assert seed_set.seeds == _PR155_SET_B
 
+    def test_mirrors_pr172(self) -> None:
+        seed_set = load_seed_sets()["C"]
+        assert seed_set.seeds == _PR172_SET_C
+
     def test_carries_exactly_the_published_sets(self) -> None:
-        """Sets are never removed upstream, so A stays alongside the newer B."""
-        assert set(load_seed_sets()) == {"A", "B"}
+        """Sets are never removed upstream, so A and B stay alongside the newer C."""
+        assert set(load_seed_sets()) == {"A", "B", "C"}
 
     def test_seeds_are_not_the_v07_constant(self) -> None:
         """v0.7 fixed every seed at 42; v1.0 rotates them, which is why the rule changed."""
@@ -59,8 +70,8 @@ class TestBundledRegistry:
     def test_each_set_keeps_its_own_adoption_window(self) -> None:
         """§4.6: adoptable for the publication cohort and the three following it.
 
-        The file-level cohort-id now names B's cohort, so A's window must come from
-        its own `cohorts:` list rather than be re-dated to B's.
+        The bundled registry is keyed by cohort, so each set's window is the list of
+        cohorts that carry it; older sets stay listed until their window ends.
         """
         sets = load_seed_sets()
         assert sets["A"].cohorts == (
@@ -75,6 +86,37 @@ class TestBundledRegistry:
             "2026-12-C0",
             "2026-12-C1",
         )
+        assert sets["C"].cohorts == ("2026-12-C0", "2026-12-C1", "2027-01-C0", "2027-01-C1")
+
+    def test_bundled_file_is_cohort_keyed(self) -> None:
+        raw = yaml.safe_load(bundled_seed_sets_path().read_text(encoding="utf-8"))
+        assert isinstance(raw["cohorts"], dict)
+        assert raw["version"] == 2.0
+
+    def test_bundled_v2_matches_its_v1_equivalent(self, tmp_path: Path) -> None:
+        """Spec §5.5: the cohort-keyed file and its set-first form load identically."""
+        windows = {
+            "A": ["2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0"],
+            "B": ["2026-11-C0", "2026-11-C1", "2026-12-C0", "2026-12-C1"],
+            "C": ["2026-12-C0", "2026-12-C1", "2027-01-C0", "2027-01-C1"],
+        }
+        seeds = {"A": _PR117_SET_A, "B": _PR155_SET_B, "C": _PR172_SET_C}
+        v1_path = tmp_path / "v1.yaml"
+        v1_path.write_text(
+            yaml.safe_dump(
+                {
+                    "cohort": {
+                        "version": 1.0,
+                        "cohort-id": "2026-12-C0",
+                        "seed_sets": [
+                            {"id": set_id, **seeds[set_id], "cohorts": windows[set_id]}
+                            for set_id in windows
+                        ],
+                    }
+                }
+            )
+        )
+        assert load_seed_sets(v1_path) == load_seed_sets()
 
     def test_bundled_file_ships_with_the_package(self) -> None:
         assert bundled_seed_sets_path().is_file()
@@ -326,6 +368,11 @@ class TestCohortKeyedShape:
 
     def test_malformed_cohort_key_is_rejected(self, tmp_path: Path) -> None:
         path = _v2(tmp_path / "s.yaml", {"2026-13-C0": [_s("Z", 1, 2, 3)]})
+        with pytest.raises(SeedSetError, match="YYYY-MM-C0/C1"):
+            load_seed_sets(path)
+
+    def test_non_string_cohort_key_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {2027: [_s("Z", 1, 2, 3)]})
         with pytest.raises(SeedSetError, match="YYYY-MM-C0/C1"):
             load_seed_sets(path)
 

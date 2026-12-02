@@ -543,13 +543,14 @@ legacy submissions, are recorded with them in `2026-09-C1`, so they are also eli
 Approval cohorts are recorded per drafter, so future additions can carry later
 cohorts in the same registry.
 
-The published sets ship as data (`src/submission_checker/data/seed_sets.yaml`), mirrored
-from the policies repo's `seedset.yaml`. Each set lists its own `cohorts:`, the §4.6
-four-cohort adoption window starting at the cohort it was published for. Older sets stay
-in the file so a submission remains bound to its set. A set without that list gets the
-window derived from the file's `cohort-id`, which names the newest set's cohort. Point
-`--seed-sets FILE` or `$MLPERF_ENDPOINTS_SEED_SETS` at a newer file to check against a
-set published after this release.
+The published sets ship as data (`src/submission_checker/data/seed_sets.yaml`), copied from
+the policies repo's `seedset.yaml`. The file is keyed by cohort: each cohort lists the sets a
+new submission may adopt in it, with the seeds repeated for every copy. A set's adoption
+window is the cohorts that list it, the §4.6 four cohorts from the one it was published for.
+Older sets stay listed in the cohorts they remain adoptable in, so a submission stays bound to
+its set. Point `--seed-sets FILE` or `$MLPERF_ENDPOINTS_SEED_SETS` at a newer file to check
+against a set published after this release; set-first (v1) files, with a `cohort:` wrapper or
+a flat `seed_sets:` list, are still read for such overrides.
 
 ### Metrics (§9.1, §14)
 

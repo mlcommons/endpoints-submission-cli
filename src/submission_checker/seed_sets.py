@@ -8,6 +8,11 @@ is not one of those published.
 The set list ships as data (``data/seed_sets.yaml``) rather than code so a newly
 published set does not need a checker release: point ``--seed-sets`` or
 ``$MLPERF_ENDPOINTS_SEED_SETS`` at a newer file and the check follows it.
+
+Two registry layouts are read. The bundled file is cohort-keyed (v2): a top-level
+``cohorts`` mapping lists, per cohort, every set a new submission may adopt in it, with
+the seeds repeated. The set-first layouts (v1, a ``cohort:`` wrapper with a ``cohort-id``,
+and the older flat ``seed_sets:`` list) are still accepted for ``--seed-sets`` overrides.
 """
 
 from __future__ import annotations
@@ -51,10 +56,12 @@ class SeedSet:
         scheduler_rng_seed: Seed for the request-issue scheduler RNG.
         sample_index_rng_seed: Seed for the sample-order RNG.
         model_seed: Seed passed through to the model / per-query salt.
-        cohorts: The cohorts during which a *new* submission may adopt this set —
-            §4.6's four-cohort adoption window, derived from the registry's
-            publication cohort. Empty only when the file declares no ``cohort-id``,
-            in which case the adoption test cannot run.
+        cohorts: The cohorts during which a *new* submission may adopt this set
+            (§4.6's four-cohort adoption window). In a cohort-keyed file these are the
+            cohort keys that list the set; in a set-first file they come from the set's
+            own ``cohorts`` list or are derived from the registry's ``cohort-id``. Empty
+            only when a set-first file declares neither, in which case the adoption
+            test cannot run.
     """
 
     id: str
@@ -75,7 +82,9 @@ def bundled_seed_sets_path() -> Path:
 
 
 def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
-    """Load the published seed sets, newest override winning.
+    """Load the published seed sets from a cohort-keyed (v2) or set-first (v1) file.
+
+    Newest override wins.
 
     Resolution order: the explicit *path*, then ``$MLPERF_ENDPOINTS_SEED_SETS``, then
     the bundled file.
@@ -87,8 +96,12 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
         Every set keyed by its id.
 
     Raises:
-        SeedSetError: If the chosen file is missing, unreadable, not valid YAML, or
-            does not carry a well-formed ``seed_sets`` list.
+        SeedSetError: If the chosen file is missing, unreadable or not valid YAML.
+            For a cohort-keyed file: ``cohorts`` is not a mapping, a cohort key is not
+            of the form YYYY-MM-C0/C1 or its value is not a list, a set is listed twice
+            in one cohort or with different seeds in two, or no sets are defined. For a
+            set-first file: no well-formed ``seed_sets`` list, or a malformed
+            ``cohort-id``. In either layout, an entry lacking an id or integer seeds.
     """
     chosen = path or _env_path() or _BUNDLED
     try:
@@ -105,8 +118,9 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
 
     entries, published = _unwrap(chosen, raw)
 
-    # §4.6 states the window in terms of the publication cohort, so the registry
-    # carries one `cohort-id` rather than listing the window per set.
+    # Set-first layout: §4.6 states the window in terms of the publication cohort, so
+    # the registry carries one `cohort-id` rather than listing the window per set (the
+    # cohort-keyed layout lists each cohort's sets instead).
     cohorts: tuple[str, ...] = ()
     if published is not None:
         parsed = Cohort.parse(published)
@@ -118,11 +132,10 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
 
     sets: dict[str, SeedSet] = {}
     for index, entry in enumerate(entries):
-        set_id, seeds = _parse_entry(chosen, f"seed_sets[{index}]", entry)
+        set_id, seeds, fields = _parse_entry(chosen, f"seed_sets[{index}]", entry)
         # A per-set `cohorts` list overrides the derived window, so a future registry
         # that publishes sets on different schedules needs no loader change.
-        assert isinstance(entry, dict)  # _parse_entry has validated it
-        explicit = entry.get("cohorts")
+        explicit = fields.get("cohorts")
         if explicit is not None and not isinstance(explicit, list):
             raise SeedSetError(f"{chosen}: seed set {set_id!r} has a non-list 'cohorts'")
         window = tuple(str(c) for c in explicit) if explicit is not None else cohorts
@@ -133,8 +146,10 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
     return sets
 
 
-def _parse_entry(path: Path, where: str, entry: object) -> tuple[str, dict[str, int]]:
-    """Validate one seed-set entry and return ``(id, seeds)``.
+def _parse_entry(
+    path: Path, where: str, entry: object
+) -> tuple[str, dict[str, int], dict[str, object]]:
+    """Validate one seed-set entry and return ``(id, seeds, entry)``.
 
     Args:
         path: The registry file, for error messages.
@@ -142,7 +157,7 @@ def _parse_entry(path: Path, where: str, entry: object) -> tuple[str, dict[str, 
         entry: The raw YAML value.
 
     Returns:
-        The set's id and its seeds keyed by field name.
+        The set's id, its seeds keyed by field name, and the validated entry mapping.
 
     Raises:
         SeedSetError: If the entry is not a mapping, has no id, or lacks an integer seed.
@@ -158,7 +173,7 @@ def _parse_entry(path: Path, where: str, entry: object) -> tuple[str, dict[str, 
         raise SeedSetError(
             f"{path}: seed set {set_id!r} must define integer {', '.join(_SEED_FIELDS)}: {exc}"
         ) from exc
-    return set_id, seeds
+    return set_id, seeds, entry
 
 
 def _load_cohort_keyed(path: Path, cohorts: dict[object, object]) -> dict[str, SeedSet]:
@@ -189,7 +204,7 @@ def _load_cohort_keyed(path: Path, cohorts: dict[object, object]) -> dict[str, S
             raise SeedSetError(f"{path}: cohorts.{key} must be a list of seed sets")
         seen_here: set[str] = set()
         for index, entry in enumerate(entries):
-            set_id, seeds = _parse_entry(path, f"cohorts.{key}[{index}]", entry)
+            set_id, seeds, _ = _parse_entry(path, f"cohorts.{key}[{index}]", entry)
             if set_id in seen_here:
                 raise SeedSetError(f"{path}: seed set {set_id!r} appears twice in cohort {key}")
             seen_here.add(set_id)

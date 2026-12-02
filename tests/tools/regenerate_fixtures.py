@@ -80,8 +80,7 @@ FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "test_submissions"
 #: The seed set every fixture binds, and the cohort it targets.
 #:
 #: §4.6 makes a set adoptable only for its publication cohort and the three
-#: following, so this must sit inside the window derived from the registry's
-#: `cohort-id` — see submission_checker.cohorts.adoption_window.
+#: following, so this must sit inside the cohorts the registry lists the set under.
 SEED_SET_ID = "A"
 TARGET_COHORT = "2026-10-C1"
 

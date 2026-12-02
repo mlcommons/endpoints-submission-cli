@@ -122,7 +122,7 @@ class TestSeedRuntimeMatch:
 @pytest.mark.unit
 class TestSeedSetAdoption:
     def test_enforced_against_the_published_registry(self, tmp_path: Path) -> None:
-        """The bundled registry now carries a cohort-id, so the window is evaluable."""
+        """The bundled registry lists each set under its cohorts, so the window is evaluable."""
         binding = SeedBinding(
             points=[_point(tmp_path)], registry=load_seed_sets(), model_dir=tmp_path
         )
