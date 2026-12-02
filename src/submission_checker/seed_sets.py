@@ -98,6 +98,11 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
     except yaml.YAMLError as exc:
         raise SeedSetError(f"Invalid YAML in seed-set file {chosen}: {exc}") from exc
 
+    if isinstance(raw, dict) and "cohorts" in raw:
+        if not isinstance(raw["cohorts"], dict):
+            raise SeedSetError(f"{chosen}: cohorts must be a mapping of cohort to seed sets")
+        return _load_cohort_keyed(chosen, raw["cohorts"])
+
     entries, published = _unwrap(chosen, raw)
 
     # §4.6 states the window in terms of the publication cohort, so the registry
@@ -113,20 +118,10 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
 
     sets: dict[str, SeedSet] = {}
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise SeedSetError(f"{chosen}: seed_sets[{index}] is not a mapping")
-        set_id = entry.get("id")
-        if not isinstance(set_id, str) or not set_id:
-            raise SeedSetError(f"{chosen}: seed_sets[{index}] has no 'id'")
-        try:
-            seeds = {name: int(entry[name]) for name in _SEED_FIELDS}
-        except (KeyError, TypeError, ValueError) as exc:
-            raise SeedSetError(
-                f"{chosen}: seed set {set_id!r} must define integer"
-                f" {', '.join(_SEED_FIELDS)}: {exc}"
-            ) from exc
+        set_id, seeds = _parse_entry(chosen, f"seed_sets[{index}]", entry)
         # A per-set `cohorts` list overrides the derived window, so a future registry
         # that publishes sets on different schedules needs no loader change.
+        assert isinstance(entry, dict)  # _parse_entry has validated it
         explicit = entry.get("cohorts")
         if explicit is not None and not isinstance(explicit, list):
             raise SeedSetError(f"{chosen}: seed set {set_id!r} has a non-list 'cohorts'")
@@ -136,6 +131,85 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
     if not sets:
         raise SeedSetError(f"{chosen} defines no seed sets")
     return sets
+
+
+def _parse_entry(path: Path, where: str, entry: object) -> tuple[str, dict[str, int]]:
+    """Validate one seed-set entry and return ``(id, seeds)``.
+
+    Args:
+        path: The registry file, for error messages.
+        where: Where the entry sits in the file, e.g. ``seed_sets[0]``.
+        entry: The raw YAML value.
+
+    Returns:
+        The set's id and its seeds keyed by field name.
+
+    Raises:
+        SeedSetError: If the entry is not a mapping, has no id, or lacks an integer seed.
+    """
+    if not isinstance(entry, dict):
+        raise SeedSetError(f"{path}: {where} is not a mapping")
+    set_id = entry.get("id")
+    if not isinstance(set_id, str) or not set_id:
+        raise SeedSetError(f"{path}: {where} has no 'id'")
+    try:
+        seeds = {name: int(entry[name]) for name in _SEED_FIELDS}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SeedSetError(
+            f"{path}: seed set {set_id!r} must define integer {', '.join(_SEED_FIELDS)}: {exc}"
+        ) from exc
+    return set_id, seeds
+
+
+def _load_cohort_keyed(path: Path, cohorts: dict[object, object]) -> dict[str, SeedSet]:
+    """Build the sets from the cohort-keyed (v2) layout.
+
+    Each cohort lists every set valid in it, with the seeds repeated; a set's
+    ``cohorts`` are the keys listing it, in file order.
+
+    Args:
+        path: The registry file, for error messages.
+        cohorts: The top-level ``cohorts`` mapping.
+
+    Returns:
+        Every set keyed by its id, in order of first appearance.
+
+    Raises:
+        SeedSetError: On a malformed cohort key or entry, a non-list cohort, a set
+            listed twice in one cohort, copies with different seeds, or no sets.
+    """
+    seeds_by_id: dict[str, dict[str, int]] = {}
+    first_seen: dict[str, str] = {}
+    listed_in: dict[str, list[str]] = {}
+    for raw_key, entries in cohorts.items():
+        key = str(raw_key)
+        if Cohort.parse(key) is None:
+            raise SeedSetError(f"{path}: cohort key {key!r} is not of the form YYYY-MM-C0/C1")
+        if not isinstance(entries, list):
+            raise SeedSetError(f"{path}: cohorts.{key} must be a list of seed sets")
+        seen_here: set[str] = set()
+        for index, entry in enumerate(entries):
+            set_id, seeds = _parse_entry(path, f"cohorts.{key}[{index}]", entry)
+            if set_id in seen_here:
+                raise SeedSetError(f"{path}: seed set {set_id!r} appears twice in cohort {key}")
+            seen_here.add(set_id)
+            if set_id not in seeds_by_id:
+                seeds_by_id[set_id] = seeds
+                first_seen[set_id] = key
+                listed_in[set_id] = []
+            elif seeds_by_id[set_id] != seeds:
+                raise SeedSetError(
+                    f"{path}: seed set {set_id!r} has different seeds in cohort"
+                    f" {first_seen[set_id]} and cohort {key}"
+                )
+            listed_in[set_id].append(key)
+
+    if not seeds_by_id:
+        raise SeedSetError(f"{path} defines no seed sets")
+    return {
+        set_id: SeedSet(id=set_id, cohorts=tuple(listed_in[set_id]), **seeds)
+        for set_id, seeds in seeds_by_id.items()
+    }
 
 
 def _unwrap(path: Path, raw: object) -> tuple[list[object], str | None]:

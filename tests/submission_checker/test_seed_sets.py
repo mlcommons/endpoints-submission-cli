@@ -281,3 +281,84 @@ class TestMalformedRegistries:
         )
         with pytest.raises(SeedSetError, match="must define integer"):
             load_seed_sets(path)
+
+
+def _v2(path: Path, cohorts: dict) -> Path:
+    path.write_text(yaml.safe_dump({"version": 2.0, "cohorts": cohorts}))
+    return path
+
+
+def _s(set_id: str, a: int, b: int, c: int) -> dict:
+    return {
+        "id": set_id,
+        "scheduler_rng_seed": a,
+        "sample_index_rng_seed": b,
+        "model_seed": c,
+    }
+
+
+class TestCohortKeyedShape:
+    def test_sets_are_rebuilt_from_their_cohorts(self, tmp_path: Path) -> None:
+        z, y = _s("Z", 1, 2, 3), _s("Y", 4, 5, 6)
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [z], "2027-03-C1": [z, y], "2027-04-C0": [z, y]},
+        )
+        sets = load_seed_sets(path)
+        assert list(sets) == ["Z", "Y"]
+        assert sets["Z"].cohorts == ("2027-03-C0", "2027-03-C1", "2027-04-C0")
+        assert sets["Y"].cohorts == ("2027-03-C1", "2027-04-C0")
+        assert sets["Z"].seeds == {
+            "scheduler_rng_seed": 1,
+            "sample_index_rng_seed": 2,
+            "model_seed": 3,
+        }
+
+    def test_mismatched_copies_are_rejected(self, tmp_path: Path) -> None:
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [_s("Z", 1, 2, 3)], "2027-03-C1": [_s("Z", 1, 2, 4)]},
+        )
+        with pytest.raises(SeedSetError, match="different seeds") as info:
+            load_seed_sets(path)
+        assert "2027-03-C0" in str(info.value)
+        assert "2027-03-C1" in str(info.value)
+
+    def test_malformed_cohort_key_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2026-13-C0": [_s("Z", 1, 2, 3)]})
+        with pytest.raises(SeedSetError, match="YYYY-MM-C0/C1"):
+            load_seed_sets(path)
+
+    def test_cohort_that_is_not_a_list_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": None})
+        with pytest.raises(SeedSetError, match="must be a list"):
+            load_seed_sets(path)
+
+    def test_duplicate_set_in_one_cohort_is_rejected(self, tmp_path: Path) -> None:
+        z = _s("Z", 1, 2, 3)
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": [z, z]})
+        with pytest.raises(SeedSetError, match="twice"):
+            load_seed_sets(path)
+
+    def test_empty_cohort_is_allowed(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": [_s("Z", 1, 2, 3)], "2027-03-C1": []})
+        assert load_seed_sets(path)["Z"].cohorts == ("2027-03-C0",)
+
+    def test_no_sets_at_all_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": []})
+        with pytest.raises(SeedSetError, match="defines no seed sets"):
+            load_seed_sets(path)
+
+    def test_entry_errors_keep_their_wording(self, tmp_path: Path) -> None:
+        no_id = _v2(tmp_path / "a.yaml", {"2027-03-C0": [{"scheduler_rng_seed": 1}]})
+        with pytest.raises(SeedSetError, match="has no 'id'"):
+            load_seed_sets(no_id)
+        no_seed = _v2(tmp_path / "b.yaml", {"2027-03-C0": [{"id": "Z"}]})
+        with pytest.raises(SeedSetError, match="must define integer"):
+            load_seed_sets(no_seed)
+
+    def test_cohorts_must_be_a_mapping(self, tmp_path: Path) -> None:
+        path = tmp_path / "s.yaml"
+        path.write_text(yaml.safe_dump({"cohorts": []}))
+        with pytest.raises(SeedSetError, match="must be a mapping"):
+            load_seed_sets(path)
