@@ -123,7 +123,7 @@ class TestBundledRegistry:
 
 
 class TestRegistryShapes:
-    """Upstream nests under `cohort:`; the older flat form is still read."""
+    """The older set-first shapes (nested under `cohort:`, or flat) are still read."""
 
     def test_upstream_cohort_shape(self, tmp_path: Path) -> None:
         path = tmp_path / "seeds.yaml"
@@ -403,6 +403,29 @@ class TestCohortKeyedShape:
         no_seed = _v2(tmp_path / "b.yaml", {"2027-03-C0": [{"id": "Z"}]})
         with pytest.raises(SeedSetError, match="must define integer"):
             load_seed_sets(no_seed)
+
+    @pytest.mark.parametrize("bad", ["3", 3.0, True])
+    def test_copy_with_a_non_integer_seed_is_rejected(self, tmp_path: Path, bad: object) -> None:
+        """A coerced copy must not pass for the real one (``"3"``/``3.0``/``True`` == 3)."""
+        path = _v2(
+            tmp_path / "s.yaml",
+            {
+                "2027-03-C0": [_s("Z", 1, 2, 3)],
+                "2027-03-C1": [{**_s("Z", 1, 2, 3), "model_seed": bad}],
+            },
+        )
+        with pytest.raises(SeedSetError, match="must define integer"):
+            load_seed_sets(path)
+
+    def test_missing_seed_error_names_the_cohort(self, tmp_path: Path) -> None:
+        z = _s("Z", 1, 2, 3)
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [z], "2027-03-C1": [{"id": "Z", "model_seed": 3}]},
+        )
+        with pytest.raises(SeedSetError, match="must define integer") as info:
+            load_seed_sets(path)
+        assert "cohorts.2027-03-C1[0]" in str(info.value)
 
     def test_cohorts_must_be_a_mapping(self, tmp_path: Path) -> None:
         path = tmp_path / "s.yaml"

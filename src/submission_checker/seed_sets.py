@@ -147,7 +147,7 @@ def load_seed_sets(path: Path | None = None) -> dict[str, SeedSet]:
 
 
 def _parse_entry(
-    path: Path, where: str, entry: object
+    path: Path, where: str, entry: object, *, strict: bool = False
 ) -> tuple[str, dict[str, int], dict[str, object]]:
     """Validate one seed-set entry and return ``(id, seeds, entry)``.
 
@@ -155,6 +155,9 @@ def _parse_entry(
         path: The registry file, for error messages.
         where: Where the entry sits in the file, e.g. ``seed_sets[0]``.
         entry: The raw YAML value.
+        strict: Require each seed to be a real ``int`` (``bool`` excluded) and name
+            *where* in the error, rather than coercing. The cohort-keyed layout needs
+            this so copies are compared as written, not as coerced.
 
     Returns:
         The set's id, its seeds keyed by field name, and the validated entry mapping.
@@ -167,11 +170,18 @@ def _parse_entry(
     set_id = entry.get("id")
     if not isinstance(set_id, str) or not set_id:
         raise SeedSetError(f"{path}: {where} has no 'id'")
+    label = f"seed set {set_id!r}" + (f" ({where})" if strict else "")
     try:
-        seeds = {name: int(entry[name]) for name in _SEED_FIELDS}
+        if strict:
+            seeds = {name: entry[name] for name in _SEED_FIELDS}
+            bad = [n for n, v in seeds.items() if not isinstance(v, int) or isinstance(v, bool)]
+            if bad:
+                raise TypeError(f"{', '.join(f'{n}={seeds[n]!r}' for n in bad)} is not an int")
+        else:
+            seeds = {name: int(entry[name]) for name in _SEED_FIELDS}
     except (KeyError, TypeError, ValueError) as exc:
         raise SeedSetError(
-            f"{path}: seed set {set_id!r} must define integer {', '.join(_SEED_FIELDS)}: {exc}"
+            f"{path}: {label} must define integer {', '.join(_SEED_FIELDS)}: {exc}"
         ) from exc
     return set_id, seeds, entry
 
@@ -204,7 +214,7 @@ def _load_cohort_keyed(path: Path, cohorts: dict[object, object]) -> dict[str, S
             raise SeedSetError(f"{path}: cohorts.{key} must be a list of seed sets")
         seen_here: set[str] = set()
         for index, entry in enumerate(entries):
-            set_id, seeds, _ = _parse_entry(path, f"cohorts.{key}[{index}]", entry)
+            set_id, seeds, _ = _parse_entry(path, f"cohorts.{key}[{index}]", entry, strict=True)
             if set_id in seen_here:
                 raise SeedSetError(f"{path}: seed set {set_id!r} appears twice in cohort {key}")
             seen_here.add(set_id)
@@ -230,8 +240,10 @@ def _load_cohort_keyed(path: Path, cohorts: dict[object, object]) -> dict[str, S
 def _unwrap(path: Path, raw: object) -> tuple[list[object], str | None]:
     """Return ``(seed-set entries, publication cohort)`` from either registry shape.
 
-    Upstream nests everything under a ``cohort:`` mapping that also carries the
-    ``cohort-id`` §4.6 counts from. The older flat ``seed_sets:`` form is still
+    The current upstream layout is the top-level ``cohorts`` mapping, read by
+    ``_load_cohort_keyed``; this handles the older set-first shapes. Those nest
+    everything under a ``cohort:`` mapping that also carries the ``cohort-id``
+    §4.6 counts from. The older flat ``seed_sets:`` form is still
     accepted so an operator can point ``--seed-sets`` at a file predating that
     change; such a file simply declares no cohort, and the adoption test stands down.
     """
@@ -246,7 +258,10 @@ def _unwrap(path: Path, raw: object) -> tuple[list[object], str | None]:
         return entries, str(published) if published is not None else None
     entries = raw.get("seed_sets")
     if not isinstance(entries, list):
-        raise SeedSetError(f"{path} must define cohort.seed_sets (or a top-level seed_sets list)")
+        raise SeedSetError(
+            f"{path} must define a top-level cohorts mapping, cohort.seed_sets "
+            "or a top-level seed_sets list"
+        )
     return entries, None
 
 
