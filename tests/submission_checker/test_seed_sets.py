@@ -32,6 +32,13 @@ _PR155_SET_B = {
     "model_seed": 2538075066783666738,
 }
 
+#: Set C, published for cohort 2026-12-C0 in `endpoints_policies` PR #172.
+_PR172_SET_C = {
+    "scheduler_rng_seed": 15102648704164468186,
+    "sample_index_rng_seed": 5702721951642215692,
+    "model_seed": 2000445130449863912,
+}
+
 
 def _write_registry(path: Path, entries: list[dict]) -> Path:
     path.write_text(yaml.safe_dump({"seed_sets": entries}))
@@ -47,9 +54,13 @@ class TestBundledRegistry:
         seed_set = load_seed_sets()["B"]
         assert seed_set.seeds == _PR155_SET_B
 
+    def test_mirrors_pr172(self) -> None:
+        seed_set = load_seed_sets()["C"]
+        assert seed_set.seeds == _PR172_SET_C
+
     def test_carries_exactly_the_published_sets(self) -> None:
-        """Sets are never removed upstream, so A stays alongside the newer B."""
-        assert set(load_seed_sets()) == {"A", "B"}
+        """Sets are never removed upstream, so A and B stay alongside the newer C."""
+        assert set(load_seed_sets()) == {"A", "B", "C"}
 
     def test_seeds_are_not_the_v07_constant(self) -> None:
         """v0.7 fixed every seed at 42; v1.0 rotates them, which is why the rule changed."""
@@ -59,8 +70,8 @@ class TestBundledRegistry:
     def test_each_set_keeps_its_own_adoption_window(self) -> None:
         """§4.6: adoptable for the publication cohort and the three following it.
 
-        The file-level cohort-id now names B's cohort, so A's window must come from
-        its own `cohorts:` list rather than be re-dated to B's.
+        The bundled registry is keyed by cohort, so each set's window is the list of
+        cohorts that carry it; older sets stay listed until their window ends.
         """
         sets = load_seed_sets()
         assert sets["A"].cohorts == (
@@ -75,13 +86,44 @@ class TestBundledRegistry:
             "2026-12-C0",
             "2026-12-C1",
         )
+        assert sets["C"].cohorts == ("2026-12-C0", "2026-12-C1", "2027-01-C0", "2027-01-C1")
+
+    def test_bundled_file_is_cohort_keyed(self) -> None:
+        raw = yaml.safe_load(bundled_seed_sets_path().read_text(encoding="utf-8"))
+        assert isinstance(raw["cohorts"], dict)
+        assert raw["version"] == 2.0
+
+    def test_bundled_v2_matches_its_v1_equivalent(self, tmp_path: Path) -> None:
+        """Spec §5.5: the cohort-keyed file and its set-first form load identically."""
+        windows = {
+            "A": ["2026-10-C1", "2026-11-C0", "2026-11-C1", "2026-12-C0"],
+            "B": ["2026-11-C0", "2026-11-C1", "2026-12-C0", "2026-12-C1"],
+            "C": ["2026-12-C0", "2026-12-C1", "2027-01-C0", "2027-01-C1"],
+        }
+        seeds = {"A": _PR117_SET_A, "B": _PR155_SET_B, "C": _PR172_SET_C}
+        v1_path = tmp_path / "v1.yaml"
+        v1_path.write_text(
+            yaml.safe_dump(
+                {
+                    "cohort": {
+                        "version": 1.0,
+                        "cohort-id": "2026-12-C0",
+                        "seed_sets": [
+                            {"id": set_id, **seeds[set_id], "cohorts": windows[set_id]}
+                            for set_id in windows
+                        ],
+                    }
+                }
+            )
+        )
+        assert load_seed_sets(v1_path) == load_seed_sets()
 
     def test_bundled_file_ships_with_the_package(self) -> None:
         assert bundled_seed_sets_path().is_file()
 
 
 class TestRegistryShapes:
-    """Upstream nests under `cohort:`; the older flat form is still read."""
+    """The older set-first shapes (nested under `cohort:`, or flat) are still read."""
 
     def test_upstream_cohort_shape(self, tmp_path: Path) -> None:
         path = tmp_path / "seeds.yaml"
@@ -280,4 +322,113 @@ class TestMalformedRegistries:
             ],
         )
         with pytest.raises(SeedSetError, match="must define integer"):
+            load_seed_sets(path)
+
+
+def _v2(path: Path, cohorts: dict) -> Path:
+    path.write_text(yaml.safe_dump({"version": 2.0, "cohorts": cohorts}))
+    return path
+
+
+def _s(set_id: str, a: int, b: int, c: int) -> dict:
+    return {
+        "id": set_id,
+        "scheduler_rng_seed": a,
+        "sample_index_rng_seed": b,
+        "model_seed": c,
+    }
+
+
+class TestCohortKeyedShape:
+    def test_sets_are_rebuilt_from_their_cohorts(self, tmp_path: Path) -> None:
+        z, y = _s("Z", 1, 2, 3), _s("Y", 4, 5, 6)
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [z], "2027-03-C1": [z, y], "2027-04-C0": [z, y]},
+        )
+        sets = load_seed_sets(path)
+        assert list(sets) == ["Z", "Y"]
+        assert sets["Z"].cohorts == ("2027-03-C0", "2027-03-C1", "2027-04-C0")
+        assert sets["Y"].cohorts == ("2027-03-C1", "2027-04-C0")
+        assert sets["Z"].seeds == {
+            "scheduler_rng_seed": 1,
+            "sample_index_rng_seed": 2,
+            "model_seed": 3,
+        }
+
+    def test_mismatched_copies_are_rejected(self, tmp_path: Path) -> None:
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [_s("Z", 1, 2, 3)], "2027-03-C1": [_s("Z", 1, 2, 4)]},
+        )
+        with pytest.raises(SeedSetError, match="different seeds") as info:
+            load_seed_sets(path)
+        assert "2027-03-C0" in str(info.value)
+        assert "2027-03-C1" in str(info.value)
+
+    def test_malformed_cohort_key_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2026-13-C0": [_s("Z", 1, 2, 3)]})
+        with pytest.raises(SeedSetError, match="YYYY-MM-C0/C1"):
+            load_seed_sets(path)
+
+    def test_non_string_cohort_key_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {2027: [_s("Z", 1, 2, 3)]})
+        with pytest.raises(SeedSetError, match="YYYY-MM-C0/C1"):
+            load_seed_sets(path)
+
+    def test_cohort_that_is_not_a_list_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": None})
+        with pytest.raises(SeedSetError, match="must be a list"):
+            load_seed_sets(path)
+
+    def test_duplicate_set_in_one_cohort_is_rejected(self, tmp_path: Path) -> None:
+        z = _s("Z", 1, 2, 3)
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": [z, z]})
+        with pytest.raises(SeedSetError, match="twice"):
+            load_seed_sets(path)
+
+    def test_empty_cohort_is_allowed(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": [_s("Z", 1, 2, 3)], "2027-03-C1": []})
+        assert load_seed_sets(path)["Z"].cohorts == ("2027-03-C0",)
+
+    def test_no_sets_at_all_is_rejected(self, tmp_path: Path) -> None:
+        path = _v2(tmp_path / "s.yaml", {"2027-03-C0": []})
+        with pytest.raises(SeedSetError, match="defines no seed sets"):
+            load_seed_sets(path)
+
+    def test_entry_errors_keep_their_wording(self, tmp_path: Path) -> None:
+        no_id = _v2(tmp_path / "a.yaml", {"2027-03-C0": [{"scheduler_rng_seed": 1}]})
+        with pytest.raises(SeedSetError, match="has no 'id'"):
+            load_seed_sets(no_id)
+        no_seed = _v2(tmp_path / "b.yaml", {"2027-03-C0": [{"id": "Z"}]})
+        with pytest.raises(SeedSetError, match="must define integer"):
+            load_seed_sets(no_seed)
+
+    @pytest.mark.parametrize("bad", ["3", 3.0, True])
+    def test_copy_with_a_non_integer_seed_is_rejected(self, tmp_path: Path, bad: object) -> None:
+        """A coerced copy must not pass for the real one (``"3"``/``3.0``/``True`` == 3)."""
+        path = _v2(
+            tmp_path / "s.yaml",
+            {
+                "2027-03-C0": [_s("Z", 1, 2, 3)],
+                "2027-03-C1": [{**_s("Z", 1, 2, 3), "model_seed": bad}],
+            },
+        )
+        with pytest.raises(SeedSetError, match="must define integer"):
+            load_seed_sets(path)
+
+    def test_missing_seed_error_names_the_cohort(self, tmp_path: Path) -> None:
+        z = _s("Z", 1, 2, 3)
+        path = _v2(
+            tmp_path / "s.yaml",
+            {"2027-03-C0": [z], "2027-03-C1": [{"id": "Z", "model_seed": 3}]},
+        )
+        with pytest.raises(SeedSetError, match="must define integer") as info:
+            load_seed_sets(path)
+        assert "cohorts.2027-03-C1[0]" in str(info.value)
+
+    def test_cohorts_must_be_a_mapping(self, tmp_path: Path) -> None:
+        path = tmp_path / "s.yaml"
+        path.write_text(yaml.safe_dump({"cohorts": []}))
+        with pytest.raises(SeedSetError, match="must be a mapping"):
             load_seed_sets(path)
