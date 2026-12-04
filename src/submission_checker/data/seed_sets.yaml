@@ -8,6 +8,7 @@
 # window of the file-level `cohort-id`, which would re-date older sets.
 #
 # Override with $MLPERF_ENDPOINTS_SEED_SETS to use a newer file without a release.
+#
 
 cohort:
   version: 1.0
