@@ -29,9 +29,11 @@ rules (§9.1 automated checks) and manages runs and submissions on the PRISM API
 | Inspect a run | `endpoints-submission-cli runs get --run-id <uuid> --json` |
 | List submissions | `endpoints-submission-cli submissions list --json` |
 | Inspect a submission | `endpoints-submission-cli submissions get --submission-id <uuid> --json` |
+| Download an archive (writes a local file) | `endpoints-submission-cli runs get --run-id <uuid> --download-to <dir>`, or `submissions get` with `--download-to <dir>` |
 
 `check-submission` exits 1 when the submission fails, and that is a result, not an
-error. Its JSON has a `results` list of `{rule, message, severity, path, spec_ref}`.
+error. Its JSON has `passed`, `errors`, `warnings` and a `results` list of
+`{rule, key, title, message, fix, severity, path, spec_ref, passed}`.
 Report the `error` results grouped by `rule`, each with its `spec_ref` (the rules
 section it enforces) and the file it points at. Mention `warning` results briefly, and
 leave out `info` results unless asked.
@@ -44,15 +46,21 @@ after they agree.
 | Task | Command | First |
 |---|---|---|
 | Upload a run | `runs create --path <dir>` | Run it with `--dry-run` and show the parsed payload |
-| Create a submission | `submissions create --division … --scenario cop\|con --availability … --run-ids <uuid> …` | Run it with `--dry-run`: it assembles the folder and runs the checker without submitting |
+| Create a submission | `submissions create --division … --scenario cop\|con --availability … --run-ids <uuid> …` (optional: `--shared-src <dir>`, `--shared-docs <dir>`, `--system-power <file>`) | Run it with `--dry-run`: it assembles the folder and runs the checker without submitting |
 | Update a submission | `submissions update --submission-id <uuid> …` | |
-| Remove a run from a submission | `submissions remove-run --submission-id <uuid> --run-id <uuid>` | |
+| Remove a run from a submission | `submissions remove-run --submission-id <uuid> --run-id <uuid>` | Irreversible: a removed run cannot be added back; below the §5.3 minimum the submission stays non-compliant |
 | Withdraw a submission | `submissions withdraw --submission-id <uuid>` | Irreversible: say so |
-| Delete a run | `runs delete --run-id <uuid>` | Irreversible: deletes the stored archive |
+| Delete a run | `runs delete --run-id <uuid>` | Irreversible. Check the run is in no active submission (withdraw that first): the archive is deleted before the API checks |
 | Pin / unpin a run | `runs pin --run-id <uuid>` / `runs unpin --run-id <uuid>` | |
 
-Never add `--yes` to `submissions create --provisional` on the user's behalf: it skips
-the confirmation that provisional results become publicly viewable.
+`submissions create --provisional` asks for confirmation on the terminal, which you
+cannot answer. Show the user the warning (the results become publicly viewable on the
+visualizer during the next cohort with a "peer review pending" disclaimer), get their
+explicit yes, then add `--yes`.
+
+`submissions create` exits 1 when the installed CLI is behind the latest release's
+major.minor; the API would reject the submission. Ask the user to run
+`pip install --upgrade endpoints-submission-cli`.
 
 Ask about an embargo before `submissions create`, not after: `--embargo-date` can be
 moved later with `submissions update` but cannot be added to a submission created

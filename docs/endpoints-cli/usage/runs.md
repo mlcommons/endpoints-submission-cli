@@ -28,9 +28,15 @@ endpoints-submission-cli runs list -j
 **Output (table):**
 
 ```
- ID                                    Model                             Concurrency  Started At
- d5d9873e-5eca-4f8d-a487-4be1cb8b440c  meta-llama/Llama-3.1-8B-Instruct  4            2025-04-10T09:00:00
+                                                            Runs
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
+┃ ID                                   ┃ Model                    ┃ Concurrency ┃ Started At          ┃ Finished At         ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
+│ d5d9873e-5eca-4f8d-a487-4be1cb8b440c │ meta-llama/Llama-3.1-8B… │           4 │ 2025-04-10 09:00:00 │ 2025-04-10 09:20:00 │
+└──────────────────────────────────────┴──────────────────────────┴─────────────┴─────────────────────┴─────────────────────┘
 ```
+
+Long model names are cut to 24 characters.
 
 ---
 
@@ -78,6 +84,7 @@ A run flagged `--test` shows as `Test Run │ Yes` in `runs get`. It is **not** 
 ├── report.txt                        # Human-readable report
 ├── sample_idx_map.json               # Sample index mapping
 ├── metrics/final_snapshot.json       # Metrics snapshot
+├── server_configs/                   # Optional; copied into the point's r<N>/
 ├── src/<implementation>/             # Merged into the bundle's shared src/ (README.md required)
 └── documentation/                    # Merged into the bundle's shared docs/
 ```
@@ -87,7 +94,8 @@ result summary, `runs create` sends `point.yaml` as `point_config`. When the fol
 a `system_power.json`, it sends that too, as `system_power`, plus a `derived` object
 computed with the submission checker's own power arithmetic: `provisioned_power_kw`,
 `point_power_kw` (scaled by the point's `nodes_used`), `system_tps_per_kw`, and
-`mlc_estimated_power` (true when any value fell back to an Appendix D default).
+`mlc_estimated_power` (true when any value fell back to an Appendix D default), and the
+`estimated` values and `problems` behind them.
 `--dry-run` prints the exact payload. When the folder has no `system_power.json`, `runs create` warns
 on stderr: `submissions create` reads it only from the uploaded archive, so a run registered
 without it needs `--system-power` there before it can back a Standardized submission.
@@ -100,9 +108,15 @@ layouts that put `result_summary.json` at the top level are not accepted by
 `runs create`.
 
 `point.yaml` is the §8.3 disclosure the Submission Checker
-validates (seeds, warmup counts, data source, region, model and dataset metadata), and it
-is copied into the bundle verbatim — the CLI does not derive it from `config.yaml` and
-does not fill in missing fields, so whatever the harness emits is what gets submitted.
+validates (seeds, warmup counts, data source, region, model and dataset metadata). The CLI
+does not derive it from `config.yaml` and does not fill in missing disclosure fields, so
+whatever the harness emits is what gets submitted. The one exception is `shared_src` /
+`shared_docs`: when a run does not declare them, the bundle builder appends them, because
+`src/<implementation>/` does not exist until the bundle is assembled. A declared value is
+checked and never overwritten; one that does not resolve fails the build. `point.yaml`
+must be a single YAML mapping; `runs create` rejects anything else. One written in flow
+style cannot be appended to, so the builder rewrites it, which drops comments and key
+order, and warns.
 
 `config.yaml` is **required** beside `point.yaml` (§8.1). It is the configuration the
 harness actually ran — endpoints writes it to every `report_dir` — and is shipped in the
@@ -118,6 +132,12 @@ fails with a message naming the run.
 That is deliberate. Defaulting to "performance" was silently destructive: an accuracy
 run whose `config.yaml` did not say would be filed as its concurrency's performance run,
 collide with the real one, and drop its accuracy results from the bundle.
+
+**What is uploaded.** The archive is the run folder as it is on disk, with two changes
+made to the archived copy only (the folder itself is not touched):
+
+- every `accuracy_results.json` has its `responses` list cut to about 10 KB;
+- a `run_metadata.json`, if present, has its `run_date` set to the run's start date.
 
 **Rollback behaviour:** if the archive upload fails after the run record has been created, the CLI automatically deletes the run record to leave a clean state. If that delete also fails, the orphaned run ID is printed so it can be cleaned up manually.
 
@@ -146,8 +166,9 @@ endpoints-submission-cli runs create --path ./results/llama3_h100_c4 --test
 
 ```
 Run created: d5d9873e-5eca-4f8d-a487-4be1cb8b440c
-Archive: gs://mlperf-runs/d5d9873e-…/d5d9873e-….tar.gz
 ```
+
+This line goes to stderr. `runs create` has no `--json` option.
 
 ---
 
@@ -224,9 +245,15 @@ endpoints-submission-cli runs delete \
 | `--run-id RUN_ID` | yes | Run UUID. |
 | `--token TOKEN` | no | API key. |
 
-> **Note:** Runs that belong to an active submission cannot be deleted. Withdraw the submission first (`submissions withdraw`), then delete the run.
+**Order of operations:** the archive is deleted from storage first, then the run record.
+A 404 on the archive (no archive) is ignored; any other archive error prints a warning and
+the command goes on to the record.
 
-**Order of operations:** archive is deleted from storage first (best-effort; a 404 is silently ignored), then the run record is deleted from the database.
+> **Note:** The archive is deleted before the API checks the run's submissions. The API
+> refuses to delete the record (HTTP 409) while the run is in an active submission, but it
+> protects the archive only when the submission is `FINALIZED` or `PUBLISHED`. Do not run
+> this on a run in an active submission: withdraw the submission first
+> (`submissions withdraw`), then delete the run.
 
 **Example:**
 
