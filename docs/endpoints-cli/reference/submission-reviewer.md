@@ -110,28 +110,58 @@ the PR tree. `updates` reports only the removals that reach the branch.
 
 ## Running it on review PRs
 
-The command is meant to run on every review PR, from a workflow kept in the review
-repository (`endpoints_submissions`, and the test repository). That workflow should:
+The command is meant to run on every review PR. This repository ships a reusable
+workflow that does so,
+[`.github/workflows/review-submission.yml`](../../../.github/workflows/review-submission.yml).
+Each review repository (`endpoints_submissions`, and the test repository) calls it from
+a small workflow of its own:
 
-- Run on `pull_request` (`opened`, `synchronize`, `reopened`), only for the lifecycle
-  manager's branches: `if: startsWith(github.head_ref, 'submission/')`.
-- Use names other than `Check submission` and `Run submission checker`. The lifecycle
-  manager matches those exact names to hand a submission over to review, and a second
-  workflow carrying them would confuse that gate.
-- Check out the PR head with its full history (`fetch-depth: 0`), because the original
+```yaml
+name: Review hints            # never "Check submission"
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions: {}
+jobs:
+  review-hints:
+    if: startsWith(github.head_ref, 'submission/')
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: mlcommons/endpoints-submission-cli/.github/workflows/review-submission.yml@<commit SHA>  # main
+    with:
+      cli-version: "1.6.2.0"
+```
+
+- **Names.** Neither the calling workflow nor its job may be named `Check submission` or
+  `Run submission checker`. The lifecycle manager matches those exact names to hand a
+  submission over to review, and a second workflow carrying them would confuse that
+  gate. The reusable workflow's own job is named `Review hints`.
+- **Permissions.** The calling job must grant `pull-requests: write` (to post the
+  comment) and `contents: read` (for the checkout). Without them the run fails at
+  startup, which GitHub shows only in the Actions tab, not on the PR.
+- **Pins.** Pin the workflow to a commit SHA of `main` and `cli-version` to a release:
+  the reviewer first shipped in 1.6.2.0. Do not tag a release just to pin the
+  workflow: every release is published to PyPI.
+- **Inputs.** `path` (where to look, default `.`), `logs-artifact` (see below) and
+  `thresholds-yaml` (overrides for the tolerances) are optional.
+
+What the workflow does:
+
+- Checks out the PR head with its full history (`fetch-depth: 0`), because the original
   submission is read from it, and with `persist-credentials: false`.
-- Install a pinned `endpoints-submission-cli` from PyPI into a virtual environment
-  outside the checkout, and run Python there with `-I`. `python -m venv` run from the
-  checkout would import a `venv.py` the submission ships, in a job holding a write
-  token.
-- Run `endpoints-submission-reviewer . --pr-base "$PR_BASE" -o review.md`, with
+- Installs `endpoints-submission-cli` from PyPI into a virtual environment outside the
+  checkout, and runs Python there with `-I`. `python -m venv` run from the checkout would
+  import a `venv.py` the submission ships, in a job holding a write token.
+- Runs `endpoints-submission-reviewer . --pr-base "$PR_BASE" -o review.md`, with
   `PR_BASE` set from `github.event.pull_request.base.sha` through `env`.
-- Post `review.md` as a PR comment, or update the earlier one. The comment starts with
-  the hidden marker `<!-- submission-reviewer -->`; look for it only among comments
-  written by `github-actions[bot]`, so a comment quoting it is never overwritten. This
-  needs `pull-requests: write`, and `contents: read` for the checkout.
-- Treat a non-zero exit as nothing to review (for example, a placeholder PR with no
-  results yet): log a warning and post nothing.
+- Posts `review.md` as a PR comment, or updates the earlier one. The comment starts with
+  the hidden marker `<!-- submission-reviewer -->`; it is looked for only among comments
+  written by `github-actions[bot]`, so a comment quoting it is never overwritten.
+- Skips a PR with no submission yet (a placeholder PR with no `results/`) with a
+  warning. Any other failure to review fails the job: a `cli-version` without the
+  reviewer, an invalid `thresholds-yaml`, or a crash. The job never fails because of
+  what the review finds.
 
 ### Supplying the per-request logs
 
@@ -141,7 +171,9 @@ ships the logs with the PR, the log checks are listed as *not evaluated*. To ena
 download each point's `events.jsonl` (and `sample_idx_map.json`) into
 `<system>/<model>/r<N>/` under one folder and pass it with `--logs-dir`. Downloading
 needs storage credentials, so do it in a separate job that hands the folder over as an
-artifact, and keep the credentials out of the reviewer job.
+artifact, and keep the credentials out of the reviewer job. Name that artifact in the
+reusable workflow's `logs-artifact` input, and make the reviewer job `needs:` the
+download job.
 
 Logs committed in the review PR are not trusted over the stored ones: with
 `--logs-dir`, only its logs are read, and a committed log that differs, or that has no
