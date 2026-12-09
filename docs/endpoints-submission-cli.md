@@ -249,6 +249,11 @@ runs. This command runs the full automated workflow:
 The submission stays `COMPLIANCE_CHECKING` until the lifecycle manager hands it to
 review (`REVIEW_PENDING`) on its next run.
 
+During a scheduled pause (currently the end-of-year break, 2026-12-15 through
+2027-01-02, Pacific time) the command refuses to create a submission; `--dry-run`,
+`submissions update`, `remove-run` and `withdraw` still work. See
+[Scheduled pauses](endpoints-cli/usage/submissions.md#submissions-create).
+
 ```bash
 endpoints-submission-cli submissions create \
   --division    DIVISION \
