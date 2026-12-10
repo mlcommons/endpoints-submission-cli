@@ -96,6 +96,15 @@ class TestActivePause:
         assert pause.name == "end-of-year-2027"
         assert pause.resumes == datetime.date(2028, 1, 2)
 
+    def test_publication_stop_does_not_move_the_submission_pause(self, pause_file: Path) -> None:
+        # publication_stop is the lifecycle manager's; submissions stop from start.
+        pause_file.write_text(
+            "pauses:\n  - name: p\n    start: 2026-12-15\n    end: 2027-01-02\n"
+            "    publication_stop: 2026-12-17\n",
+            encoding="utf-8",
+        )
+        assert _pauses.active_pause(_pacific(2026, 12, 15, 0, 0)) is not None
+
 
 @pytest.mark.unit
 class TestMalformedFile:
