@@ -16,6 +16,8 @@ dependencies = [
     "pydantic>=2.0",
     "rich>=13.0",
     "pyyaml>=6.0",
+    # zoneinfo has no time zone database of its own on Windows.
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -71,7 +73,8 @@ packages = [
 submission_checker = ["data/*.yaml"]
 # Heuristic tolerances for the §9.2 reviewer; see submission_reviewer.thresholds.
 submission_reviewer = ["data/*.yaml"]
-endpoints_submission_cli = ["skills/*/SKILL.md"]
+# Scheduled submission pauses; see endpoints_submission_cli._pauses.
+endpoints_submission_cli = ["skills/*/SKILL.md", "data/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

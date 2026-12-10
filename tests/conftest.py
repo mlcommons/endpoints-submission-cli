@@ -9,6 +9,7 @@ from collections.abc import Iterator
 import pytest
 
 from endpoints_submission_cli import _version_check
+from endpoints_submission_cli.commands import common
 from submission_checker import messages
 
 
@@ -36,3 +37,12 @@ def _no_pypi(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathF
     cache = tmp_path_factory.mktemp("version-check") / "version_check.json"
     monkeypatch.setattr(_version_check, "_CACHE_PATH", cache)
     monkeypatch.setattr(_version_check, "_fetch_latest", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_submission_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test as if no scheduled pause were in force, whatever today's date.
+
+    Tests of the pause gate patch ``common.active_pause`` themselves.
+    """
+    monkeypatch.setattr(common, "active_pause", lambda: None)

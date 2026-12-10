@@ -1,0 +1,15 @@
+# Scheduled pauses (Submission Rules, "Scheduled pauses"). During a pause no new
+# submissions are accepted. Dates are Pacific calendar dates, both ends inclusive.
+#
+# Keep in step with endpoints-lifecycle-manager's
+# src/lifecycle_manager/data/pauses.yaml, which stops publication and every
+# review clock over the same dates. Adding a pause needs a CLI release; make it
+# a minor release so the API's version gate makes every submitter upgrade.
+#
+# publication_stop is read only by the lifecycle manager (the date publication
+# stops); the CLI ignores it and stops submissions from start.
+pauses:
+  - name: end-of-year-2026
+    start: 2026-12-15
+    end: 2027-01-02
+    publication_stop: 2026-12-17

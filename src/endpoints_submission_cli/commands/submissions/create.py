@@ -25,6 +25,7 @@ from ...submissions.builder import (
 )
 from ..common import (
     _check_embargo_date,
+    _check_submission_pause,
     _confirm_provisional,
     _console,
     _get_token,
@@ -168,6 +169,8 @@ def submissions_create(
     """
     run_ids_list = list(run_ids)
     # Validate and ask before any downloads — a typo or a declined prompt should cost nothing.
+    # A scheduled pause refuses the submission outright, so it goes first.
+    _check_submission_pause(dry_run)
     if embargo_date:
         _check_embargo_date(embargo_date, require_future=True)
     if provisional and not dry_run:

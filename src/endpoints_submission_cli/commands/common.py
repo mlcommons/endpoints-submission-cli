@@ -13,13 +13,16 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .. import _http
+from .._pauses import active_pause
 from ..exceptions import AuthError, SubmissionCheckError
 
 __all__ = [
     "_check_embargo_date",
+    "_check_submission_pause",
     "_confirm_provisional",
     "_console",
     "_get_token",
@@ -65,6 +68,30 @@ def _check_embargo_date(value: str, *, require_future: bool) -> None:
     if require_future and parsed <= datetime.datetime.now(datetime.timezone.utc):
         _console.print(f"[bold red]--embargo-date {value} is not in the future.[/bold red]")
         sys.exit(1)
+
+
+def _check_submission_pause(dry_run: bool) -> None:
+    """Exit 1 if a scheduled pause is in force, unless this is a dry run.
+
+    During a pause (see :mod:`endpoints_submission_cli._pauses`) no new submission is
+    accepted. A dry run changes nothing, so it only warns and carries on.
+    """
+    pause = active_pause()
+    if pause is None:
+        return
+    message = escape(
+        f"Submissions are paused ({pause.name}: {pause.start.isoformat()} through"
+        f" {pause.end.isoformat()}, Pacific time). New submissions open again on"
+        f" {pause.resumes.isoformat()}. --dry-run, submissions update, remove-run and"
+        " withdraw still work."
+    )
+    if not dry_run:
+        _console.print(f"[bold red]{message}[/bold red]")
+        sys.exit(1)
+    _console.print(
+        f"[yellow]{message} A real submission would be refused now; continuing because"
+        " this is a dry run.[/yellow]"
+    )
 
 
 def _confirm_provisional(assume_yes: bool) -> None:

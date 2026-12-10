@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,8 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+from endpoints_submission_cli import _pauses
+from endpoints_submission_cli.commands import common
 from endpoints_submission_cli.exceptions import APIError, SubmissionCheckError
 from endpoints_submission_cli.main import app
 from endpoints_submission_cli.submissions.builder import PENDING_SUBMISSION_ID
@@ -501,6 +504,48 @@ class TestSubmissionsUpdate:
 
 
 @pytest.mark.unit
+class TestSubmissionPauseLeavesOtherCommands:
+    """A pause stops new submissions only; existing ones can still be changed."""
+
+    @pytest.fixture(autouse=True)
+    def _paused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pause = _pauses.Pause(
+            "end-of-year-2026", datetime.date(2026, 12, 15), datetime.date(2027, 1, 2)
+        )
+        monkeypatch.setattr(common, "active_pause", lambda: pause)
+
+    def test_update_works_during_pause(self) -> None:
+        updated = {**SUBMISSION_OUT, "target_availability_date": "2026-06-01"}
+        with patch(
+            "endpoints_submission_cli.submissions.api.update_submission", return_value=updated
+        ) as mock_patch:
+            with patch("endpoints_submission_cli._http.get_token", return_value=TOKEN):
+                _run_app(
+                    "submissions",
+                    "update",
+                    "--submission-id",
+                    SUBMISSION_ID,
+                    "--target-availability-date",
+                    "2026-06-01",
+                    *_TOKEN_ARGS,
+                )
+        mock_patch.assert_called_once()
+
+    def test_withdraw_works_during_pause(self) -> None:
+        withdrawn = {**SUBMISSION_OUT, "status": "WITHDRAWN", "pr_number": None}
+        with (
+            patch(
+                "endpoints_submission_cli.submissions.api.withdraw_submission",
+                return_value=withdrawn,
+            ) as mock_withdraw,
+            patch("endpoints_submission_cli.submissions.api.delete_submission_archive"),
+            patch("endpoints_submission_cli._http.get_token", return_value=TOKEN),
+        ):
+            _run_app("submissions", "withdraw", "--submission-id", SUBMISSION_ID, *_TOKEN_ARGS)
+        mock_withdraw.assert_called_once()
+
+
+@pytest.mark.unit
 class TestSubmissionsWithdraw:
     def test_withdraw_success(self) -> None:
         withdrawn = {**SUBMISSION_OUT, "status": "WITHDRAWN", "pr_number": _PR_NUMBER}
@@ -887,6 +932,69 @@ class TestSubmissionsCreate:
         ):
             result = _runner.invoke(app, [*self._CREATE_ARGS, "--dry-run"])
         assert "continuing: this is a dry run" in _flat(result.output)
+        mock_dl.assert_called_once()
+
+    @staticmethod
+    def _clock(monkeypatch: pytest.MonkeyPatch, now: datetime.datetime) -> None:
+        """Evaluate the shipped pause file at *now* instead of the real clock."""
+        monkeypatch.setattr(common, "active_pause", lambda: _pauses.active_pause(now))
+
+    def test_create_refused_during_pause(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._clock(monkeypatch, datetime.datetime(2026, 12, 20, 12, tzinfo=_pauses.PACIFIC))
+        with (
+            patch("endpoints_submission_cli._http.get_token", return_value=TOKEN) as mock_token,
+            patch("endpoints_submission_cli.runs.api.download_run_archive") as mock_dl,
+            patch("endpoints_submission_cli.submissions.api.create_submission") as mock_create,
+        ):
+            result = _runner.invoke(app, list(self._CREATE_ARGS))
+        assert result.exit_code == 1
+        out = _flat(result.output)
+        assert "Submissions are paused (end-of-year-2026: 2026-12-15 through 2027-01-02" in out
+        assert "New submissions open again on 2027-01-03" in out
+        assert "--dry-run, submissions update, remove-run and withdraw still work" in out
+        assert "dry run" not in out.replace("--dry-run", "")
+        # Refused before anything else: no token lookup, no download, no API call.
+        mock_token.assert_not_called()
+        mock_dl.assert_not_called()
+        mock_create.assert_not_called()
+
+    def test_create_refused_during_pause_before_other_validation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The pause wins over a bad --embargo-date: there is nothing to fix today."""
+        self._clock(monkeypatch, datetime.datetime(2027, 1, 2, 23, 59, tzinfo=_pauses.PACIFIC))
+        result = _runner.invoke(app, [*self._CREATE_ARGS, "--embargo-date", "not-a-date"])
+        assert result.exit_code == 1
+        out = _flat(result.output)
+        assert "Submissions are paused" in out
+        assert "Invalid --embargo-date" not in out
+
+    def test_create_dry_run_during_pause_warns_and_continues(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._clock(monkeypatch, datetime.datetime(2026, 12, 15, 8, tzinfo=datetime.timezone.utc))
+        with (
+            patch(
+                "endpoints_submission_cli.runs.api.download_run_archive",
+                side_effect=APIError("not found"),
+            ) as mock_dl,
+            patch("endpoints_submission_cli.submissions.api.create_submission") as mock_create,
+        ):
+            result = _runner.invoke(app, [*self._CREATE_ARGS, "--dry-run"])
+        out = _flat(result.output)
+        assert "Submissions are paused" in out
+        assert "A real submission would be refused now; continuing because this is a dry run" in out
+        mock_dl.assert_called_once()
+        mock_create.assert_not_called()
+
+    def test_create_outside_pause_unaffected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._clock(monkeypatch, datetime.datetime(2027, 1, 3, tzinfo=_pauses.PACIFIC))
+        with patch(
+            "endpoints_submission_cli.runs.api.download_run_archive",
+            side_effect=APIError("not found"),
+        ) as mock_dl:
+            result = _runner.invoke(app, list(self._CREATE_ARGS))
+        assert "paused" not in _flat(result.output)
         mock_dl.assert_called_once()
 
     def test_create_checker_failure_exits_1(self, tmp_path: Path) -> None:
