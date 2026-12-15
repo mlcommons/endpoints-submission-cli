@@ -510,7 +510,7 @@ class TestSubmissionPauseLeavesOtherCommands:
     @pytest.fixture(autouse=True)
     def _paused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         pause = _pauses.Pause(
-            "end-of-year-2026", datetime.date(2026, 12, 15), datetime.date(2027, 1, 2)
+            "end-of-year-2026", datetime.date(2026, 12, 16), datetime.date(2027, 1, 2)
         )
         monkeypatch.setattr(common, "active_pause", lambda: pause)
 
@@ -949,7 +949,7 @@ class TestSubmissionsCreate:
             result = _runner.invoke(app, list(self._CREATE_ARGS))
         assert result.exit_code == 1
         out = _flat(result.output)
-        assert "Submissions are paused (end-of-year-2026: 2026-12-15 through 2027-01-02" in out
+        assert "Submissions are paused (end-of-year-2026: 2026-12-16 through 2027-01-02" in out
         assert "New submissions open again on 2027-01-03" in out
         assert "--dry-run, submissions update, remove-run and withdraw still work" in out
         assert "dry run" not in out.replace("--dry-run", "")
@@ -972,7 +972,7 @@ class TestSubmissionsCreate:
     def test_create_dry_run_during_pause_warns_and_continues(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        self._clock(monkeypatch, datetime.datetime(2026, 12, 15, 8, tzinfo=datetime.timezone.utc))
+        self._clock(monkeypatch, datetime.datetime(2026, 12, 16, 8, tzinfo=datetime.timezone.utc))
         with (
             patch(
                 "endpoints_submission_cli.runs.api.download_run_archive",
@@ -987,8 +987,18 @@ class TestSubmissionsCreate:
         mock_dl.assert_called_once()
         mock_create.assert_not_called()
 
-    def test_create_outside_pause_unaffected(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._clock(monkeypatch, datetime.datetime(2027, 1, 3, tzinfo=_pauses.PACIFIC))
+    @pytest.mark.parametrize(
+        "now",
+        [
+            # The last minute before the pause: Dec 15 is open until end of day, Pacific.
+            datetime.datetime(2026, 12, 15, 23, 59, tzinfo=_pauses.PACIFIC),
+            datetime.datetime(2027, 1, 3, tzinfo=_pauses.PACIFIC),
+        ],
+    )
+    def test_create_outside_pause_unaffected(
+        self, monkeypatch: pytest.MonkeyPatch, now: datetime.datetime
+    ) -> None:
+        self._clock(monkeypatch, now)
         with patch(
             "endpoints_submission_cli.runs.api.download_run_archive",
             side_effect=APIError("not found"),

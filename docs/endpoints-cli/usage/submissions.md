@@ -64,9 +64,11 @@ The CLI does not open the review pull request. `pr_url` and `pr_number` remain o
 submission record and are shown by `submissions get` once whatever opens it has set them.
 
 **Scheduled pauses.** No new submissions are accepted during a scheduled pause. The
-current one is the end-of-year break, **2026-12-15 through 2027-01-02** (Pacific
-calendar dates, both inclusive); submissions open again on 2027-01-03. During a pause
-`submissions create` exits 1 before downloading anything. `--dry-run` still assembles
+current one is the end-of-year break, **2026-12-16 through 2027-01-02** (Pacific
+calendar dates, both inclusive): submissions are accepted until the end of December 15,
+Pacific time, and open again on 2027-01-03. The API refuses new submissions over the
+same dates, whatever the CLI version. During a pause `submissions create` exits 1
+before downloading anything. `--dry-run` still assembles
 and checks the bundle, with a warning that a real submission would be refused.
 `submissions update`, `remove-run` and `withdraw` work as usual. The lifecycle manager
 stops review clocks and publishes nothing for the duration. The dates ship with the CLI

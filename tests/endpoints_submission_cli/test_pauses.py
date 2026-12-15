@@ -32,7 +32,7 @@ class TestShippedFile:
     def test_loads_end_of_year_2026(self) -> None:
         pauses = _pauses.load_pauses()
         assert (
-            Pause("end-of-year-2026", datetime.date(2026, 12, 15), datetime.date(2027, 1, 2))
+            Pause("end-of-year-2026", datetime.date(2026, 12, 16), datetime.date(2027, 1, 2))
             in pauses
         )
 
@@ -50,14 +50,16 @@ class TestActivePause:
     @pytest.mark.parametrize(
         ("now", "active"),
         [
-            (_pacific(2026, 12, 14, 23, 59), False),
-            (_pacific(2026, 12, 15, 0, 0), True),
+            # Submissions stay open through the end of Dec 15, Pacific.
+            (_pacific(2026, 12, 15, 0, 0), False),
+            (_pacific(2026, 12, 15, 23, 59), False),
+            (_pacific(2026, 12, 16, 0, 0), True),
             (_pacific(2026, 12, 25, 12, 0), True),
             (_pacific(2027, 1, 2, 23, 59), True),
             (_pacific(2027, 1, 3, 0, 0), False),
-            # 07:59 UTC is still 23:59 on Dec 14 in Los Angeles (PST, UTC-8).
-            (datetime.datetime(2026, 12, 15, 7, 59, tzinfo=_UTC), False),
-            (datetime.datetime(2026, 12, 15, 8, 0, tzinfo=_UTC), True),
+            # 07:59 UTC is still 23:59 on Dec 15 in Los Angeles (PST, UTC-8).
+            (datetime.datetime(2026, 12, 16, 7, 59, tzinfo=_UTC), False),
+            (datetime.datetime(2026, 12, 16, 8, 0, tzinfo=_UTC), True),
             # Jan 3 08:00 UTC is midnight Pacific: open again.
             (datetime.datetime(2027, 1, 3, 7, 59, tzinfo=_UTC), True),
             (datetime.datetime(2027, 1, 3, 8, 0, tzinfo=_UTC), False),

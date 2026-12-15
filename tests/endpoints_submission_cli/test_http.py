@@ -64,6 +64,21 @@ class TestRaiseStatus:
         with pytest.raises(APIError, match="upgrade please"):
             _raise_status(_status_error(426, text="upgrade please"))
 
+    def test_submission_pause_shows_only_the_detail(self) -> None:
+        detail = (
+            "Submissions are paused (end-of-year-2026: 2026-12-16 through 2027-01-02,"
+            " Pacific time). New submissions open again on 2027-01-03."
+        )
+        with pytest.raises(APIError) as info:
+            _raise_status(_status_error(503, json={"detail": detail}))
+        assert str(info.value) == detail
+
+    def test_other_503_keeps_the_status_and_body(self) -> None:
+        with pytest.raises(APIError, match=r"API error 503: .*PRISM unavailable"):
+            _raise_status(_status_error(503, json={"detail": "PRISM unavailable"}))
+        with pytest.raises(APIError, match=r"API error 503: Service Unavailable"):
+            _raise_status(_status_error(503, text="Service Unavailable"))
+
     def test_other_errors_keep_the_status_and_body(self) -> None:
         with pytest.raises(APIError, match=r"API error 400: .*bad run"):
             _raise_status(_status_error(400, json={"detail": "bad run"}))

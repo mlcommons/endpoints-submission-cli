@@ -73,6 +73,15 @@ def _raise_status(exc: httpx.HTTPStatusError) -> NoReturn:
         except (ValueError, KeyError, TypeError):
             detail = exc.response.text[:500]
         raise APIError(str(detail)) from exc
+    if exc.response.status_code == 503:
+        # During a scheduled pause the API refuses new submissions with a 503 whose
+        # detail says when they reopen. Any other 503 (an outage) keeps the generic text.
+        try:
+            detail = exc.response.json()["detail"]
+        except (ValueError, KeyError, TypeError):
+            detail = None
+        if isinstance(detail, str) and detail.startswith("Submissions are paused"):
+            raise APIError(detail) from exc
     body = exc.response.text[:500]  # truncate to avoid dumping full HTML/JSON error pages into logs
     raise APIError(f"API error {exc.response.status_code}: {body}") from exc
 
