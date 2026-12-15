@@ -63,6 +63,14 @@ review deadlines are measured from.
 The CLI does not open the review pull request. `pr_url` and `pr_number` remain on the
 submission record and are shown by `submissions get` once whatever opens it has set them.
 
+**When the API refuses the submission.** The API decides whether a new submission is
+accepted. During a scheduled pause, for instance, it refuses every new submission
+([Submission Rules §4.7](https://github.com/mlcommons/endpoints_policies/blob/main/endpoints_submission_rules.md#47-scheduled-pauses)).
+If step 4 is refused, the command exits 1 and prints the reason the API gave. If the
+API gave no reason, only a status, the command also points you to the scheduled pauses
+in the rules. Nothing has been created, so run the command again once the cause is
+resolved.
+
 ```bash
 endpoints-submission-cli submissions create \
   --division DIVISION \

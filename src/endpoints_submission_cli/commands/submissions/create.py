@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn
 
 from submission_checker import layout
@@ -33,6 +34,39 @@ from ..common import (
 )
 
 __all__ = ["submissions_create"]
+
+#: Submission Rules §4.7: no new submissions are accepted during a scheduled pause.
+SCHEDULED_PAUSES_URL = (
+    "https://github.com/mlcommons/endpoints_policies/blob/main/"
+    "endpoints_submission_rules.md#47-scheduled-pauses"
+)
+
+
+def _report_create_refusal(exc: APIError) -> None:
+    """Tell the submitter why the API refused ``POST /submissions``.
+
+    The API decides whether a submission is accepted, scheduled pauses included, and
+    says why when it refuses; show that reason as given. When the response carries no
+    reason (only a status, or a proxy's error page), point at the scheduled pauses in
+    the rules, the likeliest cause a bare refusal leaves unexplained.
+    """
+    if exc.status_code is None:
+        # The request never got an answer (timeout, DNS, connection refused).
+        _console.print(f"[bold red]API error creating submission:[/bold red] {escape(str(exc))}")
+        return
+    if exc.detail is not None:
+        _console.print(
+            f"[bold red]API error creating submission (HTTP {exc.status_code}):[/bold red]"
+            f" {escape(exc.detail)}"
+        )
+        return
+    _console.print(f"[bold red]API error creating submission:[/bold red] {escape(str(exc))}")
+    _console.print(
+        "[yellow]The API gave no reason. No new submissions are accepted during a"
+        " scheduled pause: check the scheduled pauses in the Submission Rules (§4.7):[/yellow]"
+    )
+    # On a line of its own and never wrapped, so the link stays whole and clickable.
+    _console.print(f"[yellow]{SCHEDULED_PAUSES_URL}[/yellow]", soft_wrap=True)
 
 
 @click.command("create")
@@ -272,7 +306,7 @@ def submissions_create(
         try:
             sub_out = subs_api.create_submission(resolved_token, payload)
         except APIError as exc:
-            _console.print(f"[bold red]API error creating submission:[/bold red] {exc}")
+            _report_create_refusal(exc)
             sys.exit(1)
 
         submission_id: str = sub_out["id"]

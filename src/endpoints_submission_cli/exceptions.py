@@ -13,7 +13,21 @@ __all__ = [
 
 
 class APIError(Exception):
-    """Raised when a Submission API call fails."""
+    """Raised when a Submission API call fails.
+
+    ``status_code`` is the HTTP status when the API answered, ``None`` when the
+    request never got a response. ``detail`` is the reason the API gave, when it
+    gave one: it is ``None`` when the response carried no reason of its own (a
+    non-JSON body, or a ``detail`` that only repeats the status, such as
+    "Service Unavailable").
+    """
+
+    def __init__(
+        self, message: str, *, status_code: int | None = None, detail: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
 
 
 class AuthError(APIError):
