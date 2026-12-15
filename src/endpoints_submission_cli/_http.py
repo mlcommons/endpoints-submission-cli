@@ -8,6 +8,7 @@ error translators, and the four verb helpers used by the domain API modules.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, NoReturn
@@ -61,20 +62,40 @@ def _headers(token: str) -> dict[str, str]:
     return {"X-API-Key": token}
 
 
+def _api_detail(response: httpx.Response) -> str | None:
+    """The reason the API gave for an error response, or ``None`` if it gave none.
+
+    The API reports errors as JSON ``{"detail": ...}``. A body that is not JSON (a
+    proxy or load balancer page), has no ``detail``, or whose ``detail`` only repeats
+    the status's reason phrase (FastAPI's default, e.g. "Service Unavailable") says
+    nothing beyond the status code, so it counts as no reason.
+    """
+    try:
+        detail = response.json()["detail"]
+        if not isinstance(detail, str):
+            # Validation errors (422) carry a list of problems: specific, just not text.
+            detail = json.dumps(detail)
+    except (ValueError, KeyError, TypeError):
+        return None
+    detail = detail.strip()[:500]
+    if not detail or detail.casefold() == response.reason_phrase.casefold():
+        return None
+    return detail
+
+
 # Translates an httpx HTTP error (4xx/5xx response) into our own APIError/AuthError.
 def _raise_status(exc: httpx.HTTPStatusError) -> NoReturn:
-    if exc.response.status_code in (401, 403):
-        raise AuthError(f"Authentication failed (HTTP {exc.response.status_code})") from exc
-    if exc.response.status_code == 426:
+    status = exc.response.status_code
+    if status in (401, 403):
+        raise AuthError(f"Authentication failed (HTTP {status})", status_code=status) from exc
+    detail = _api_detail(exc.response)
+    if status == 426:
         # The API only accepts some requests from the latest CLI release; its detail
         # names the release and the upgrade command, so show just that.
-        try:
-            detail = exc.response.json()["detail"]
-        except (ValueError, KeyError, TypeError):
-            detail = exc.response.text[:500]
-        raise APIError(str(detail)) from exc
+        message = detail or exc.response.text[:500]
+        raise APIError(message, status_code=status, detail=detail) from exc
     body = exc.response.text[:500]  # truncate to avoid dumping full HTML/JSON error pages into logs
-    raise APIError(f"API error {exc.response.status_code}: {body}") from exc
+    raise APIError(f"API error {status}: {body}", status_code=status, detail=detail) from exc
 
 
 # Translates an httpx network/transport error (timeout, connection refused, DNS failure, etc.)
