@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import click
+from rich.markup import escape
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn
+
+from submission_checker import layout
 
 from ..._version_check import REQUIRED_COMPONENTS, UPGRADE_COMMAND, outdated
 from ...exceptions import APIError, SubmissionBuildError, SubmissionCheckError
@@ -31,6 +34,39 @@ from ..common import (
 )
 
 __all__ = ["submissions_create"]
+
+#: Submission Rules §4.7: no new submissions are accepted during a scheduled pause.
+SCHEDULED_PAUSES_URL = (
+    "https://github.com/mlcommons/endpoints_policies/blob/main/"
+    "endpoints_submission_rules.md#47-scheduled-pauses"
+)
+
+
+def _report_create_refusal(exc: APIError) -> None:
+    """Tell the submitter why the API refused ``POST /submissions``.
+
+    The API decides whether a submission is accepted, scheduled pauses included, and
+    says why when it refuses; show that reason as given. When the response carries no
+    reason (only a status, or a proxy's error page), point at the scheduled pauses in
+    the rules, the likeliest cause a bare refusal leaves unexplained.
+    """
+    if exc.status_code is None:
+        # The request never got an answer (timeout, DNS, connection refused).
+        _console.print(f"[bold red]API error creating submission:[/bold red] {escape(str(exc))}")
+        return
+    if exc.detail is not None:
+        _console.print(
+            f"[bold red]API error creating submission (HTTP {exc.status_code}):[/bold red]"
+            f" {escape(exc.detail)}"
+        )
+        return
+    _console.print(f"[bold red]API error creating submission:[/bold red] {escape(str(exc))}")
+    _console.print(
+        "[yellow]The API gave no reason. No new submissions are accepted during a"
+        " scheduled pause: check the scheduled pauses in the Submission Rules (§4.7):[/yellow]"
+    )
+    # On a line of its own and never wrapped, so the link stays whole and clickable.
+    _console.print(f"[yellow]{SCHEDULED_PAUSES_URL}[/yellow]", soft_wrap=True)
 
 
 @click.command("create")
@@ -82,6 +118,16 @@ __all__ = ["submissions_create"]
     help=(
         "Directory whose contents are added to the submission's shared docs/ tree. "
         "Merged in, not nested. Repeatable."
+    ),
+)
+@click.option(
+    "--system-power",
+    "system_power",
+    default=None,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "Local system_power.json for the submission's system, used instead of the "
+        "runs' copies. For runs uploaded without one; the runs must all be of one system."
     ),
 )
 @click.option(
@@ -137,6 +183,7 @@ def submissions_create(
     run_ids: tuple[str, ...],
     shared_src_dirs: tuple[Path, ...],
     shared_docs_dirs: tuple[Path, ...],
+    system_power: Path | None,
     provisional: bool,
     assume_yes: bool,
     target_availability_date: str | None,
@@ -214,6 +261,7 @@ def submissions_create(
                 shared_src_dirs=shared_src_dirs,
                 shared_docs_dirs=shared_docs_dirs,
                 target_availability_date=target_availability_date,
+                system_power=system_power,
             )
         except SubmissionBuildError as exc:
             _console.print(f"[bold red]Build error:[/bold red] {exc}")
@@ -225,6 +273,8 @@ def submissions_create(
             _run_submission_checker(submission_dir)
         except SubmissionCheckError as exc:
             _console.print(f"[bold red]Submission checker failed:[/bold red]\n{exc}")
+            for hint in _system_power_hints(submission_dir):
+                _console.print(f"[yellow]{hint}[/yellow]")
             sys.exit(1)
 
         if dry_run:
@@ -256,7 +306,7 @@ def submissions_create(
         try:
             sub_out = subs_api.create_submission(resolved_token, payload)
         except APIError as exc:
-            _console.print(f"[bold red]API error creating submission:[/bold red] {exc}")
+            _report_create_refusal(exc)
             sys.exit(1)
 
         submission_id: str = sub_out["id"]
@@ -294,3 +344,24 @@ def submissions_create(
         # then — review deadlines key off that time, so the CLI must not set it.
 
     _console.print(f"[bold green]Submission created:[/bold green] {submission_id}")
+
+
+def _system_power_hints(submission_dir: Path) -> list[str]:
+    """Explain a missing ``system_power.json`` in terms of where the build reads it from.
+
+    The bundle is assembled from the uploaded run archives alone, so a descriptor kept
+    only in the submitter's local results tree never reaches it — and the checker's own
+    message, written for a finished tree, does not say that.
+    """
+    missing = [
+        d.name
+        for d in sorted(submission_dir.glob(f"*/{layout.RESULTS_DIR}/*"))
+        if d.is_dir() and not (d / layout.SYSTEM_POWER_JSON).is_file()
+    ]
+    return [
+        f"{system}: none of its uploaded runs contains {layout.SYSTEM_POWER_JSON}."
+        " submissions create builds from the run archives, not your local results tree."
+        " Pass --system-power <path>, or re-register the runs with"
+        f" {layout.SYSTEM_POWER_JSON} beside point.yaml."
+        for system in missing
+    ]

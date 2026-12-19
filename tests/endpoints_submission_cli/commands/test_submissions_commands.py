@@ -927,6 +927,44 @@ class TestSubmissionsCreate:
                         )
         assert result.exit_code == 1
 
+    def test_create_checker_failure_explains_missing_system_power(self, tmp_path: Path) -> None:
+        """The bundle is built from the run archives; say so when the descriptor is absent."""
+        fake_archive = _make_fake_archive(tmp_path)
+        fake_sub_dir = tmp_path / "sub"
+        (fake_sub_dir / PENDING_SUBMISSION_ID / "results" / "HPE_sys").mkdir(parents=True)
+
+        with patch("endpoints_submission_cli._http.get_token", return_value=TOKEN):
+            with patch(
+                "endpoints_submission_cli.runs.api.download_run_archive", return_value=fake_archive
+            ):
+                with patch(
+                    "endpoints_submission_cli.commands.submissions.create.build_submission_folder",
+                    return_value=fake_sub_dir,
+                ):
+                    with patch(
+                        "endpoints_submission_cli.commands.submissions.create._run_submission_checker",
+                        side_effect=SubmissionCheckError("Missing system_power.json"),
+                    ):
+                        result = _runner.invoke(
+                            app,
+                            [
+                                "submissions",
+                                "create",
+                                "--division",
+                                "standardized",
+                                "--scenario",
+                                "cop",
+                                "--availability",
+                                "available",
+                                "--run-ids",
+                                RUN_ID,
+                                *_TOKEN_ARGS,
+                            ],
+                        )
+        assert result.exit_code == 1
+        assert "HPE_sys" in result.output
+        assert "--system-power" in result.output
+
     def test_create_api_error_exits_1(self, tmp_path: Path) -> None:
         fake_archive = _make_fake_archive(tmp_path)
         fake_sub_dir = tmp_path / "sub"
@@ -1375,3 +1413,64 @@ class TestCreateLocalRemoved:
         result = CliRunner().invoke(app, ["submissions", "--help"])
         assert result.exit_code == 0
         assert "create-local" not in result.output
+
+
+@pytest.mark.unit
+class TestCreateRefusedByTheAPI:
+    """When the API refuses `POST /submissions`, the submitter is told why."""
+
+    _CREATE_ARGS = [
+        "submissions",
+        "create",
+        "--division",
+        "standardized",
+        "--scenario",
+        "cop",
+        "--availability",
+        "available",
+        "--run-ids",
+        RUN_ID,
+        *_TOKEN_ARGS,
+    ]
+    _PAUSED = (
+        "Submissions are paused (end-of-year-2026: 2026-12-16 through 2027-01-02,"
+        " Pacific time). New submissions open again on 2027-01-03."
+    )
+    _HINT = "check the scheduled pauses in the Submission Rules (§4.7)"
+
+    def _create(self, tmp_path: Path, error: APIError) -> tuple[int, str]:
+        with _patched_create(tmp_path) as mock_create:
+            mock_create.side_effect = error
+            result = _runner.invoke(app, self._CREATE_ARGS)
+        return result.exit_code, _flat(result.output)
+
+    def test_the_api_reason_is_shown(self, tmp_path: Path) -> None:
+        error = APIError("API error 503: {...}", status_code=503, detail=self._PAUSED)
+        code, output = self._create(tmp_path, error)
+        assert code == 1
+        assert f"API error creating submission (HTTP 503): {self._PAUSED}" in output
+        # The raw JSON body is not repeated, and a specific reason needs no hint.
+        assert "{...}" not in output
+        assert self._HINT not in output
+
+    def test_a_bare_refusal_points_at_the_scheduled_pauses(self, tmp_path: Path) -> None:
+        error = APIError("API error 503: Service Unavailable", status_code=503)
+        code, output = self._create(tmp_path, error)
+        assert code == 1
+        assert "API error creating submission: API error 503: Service Unavailable" in output
+        assert "The API gave no reason." in output
+        assert self._HINT in output
+        assert "endpoints_submission_rules.md#47-scheduled-pauses" in output
+
+    def test_no_hint_when_the_api_never_answered(self, tmp_path: Path) -> None:
+        error = APIError("Request failed: ConnectError: connection refused")
+        code, output = self._create(tmp_path, error)
+        assert code == 1
+        assert "API error creating submission: Request failed: ConnectError" in output
+        assert self._HINT not in output
+
+    def test_markup_in_the_reason_is_printed_literally(self, tmp_path: Path) -> None:
+        error = APIError("x", status_code=400, detail="run [bold]r-1[/bold] is not yours")
+        code, output = self._create(tmp_path, error)
+        assert code == 1
+        assert "run [bold]r-1[/bold] is not yours" in output

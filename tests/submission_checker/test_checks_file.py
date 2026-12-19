@@ -170,6 +170,30 @@ class TestRegionDeclaredValidator:
 
 
 @pytest.mark.unit
+class TestSeedSetMissing:
+    @pytest.mark.parametrize("seed", [42, 7])
+    def test_one_disclosure_error_and_no_seed_value_check(self, tmp_path, seed):
+        """§4.6: no seed set means no binding; seed 42 is not a fallback."""
+        config = PointConfig.model_validate(
+            {
+                "concurrency": 64,
+                "runtime_settings": {
+                    "runtime": {"scheduler_rng_seed": seed, "sample_index_rng_seed": seed}
+                },
+            },
+            context={"yaml_path": tmp_path / "point_64.yaml"},
+        )
+        disclosure = [
+            r
+            for r in config._check_results
+            if r.rule == "point-disclosure-complete" and r.severity == Severity.ERROR
+        ]
+        assert len(disclosure) == 1
+        assert "seed_set" in disclosure[0].message
+        assert not [r for r in config._check_results if r.rule.startswith("seed")]
+
+
+@pytest.mark.unit
 class TestAccuracyResultModel:
     def test_scores_accessible(self):
         ar = AccuracyResult(
@@ -211,6 +235,26 @@ class TestAccuracyResultModel:
             "tokens_per_sample": pytest.approx(7338.1),
         }
         assert "num_samples" not in scores and "status" not in scores
+
+    def test_null_score_does_not_promote_timing_metadata_to_metrics(self):
+        ar = AccuracyResult({"ds": {"score": None, "osl_tokenize_s": 19.085}})
+        assert ar.metric_scores() == {}
+
+    def test_unreadable_metrics_are_what_metric_scores_skips(self):
+        ar = AccuracyResult(
+            {
+                "named": {"score": {"rouge1": "38.7", "rouge2": None}},
+                "scalar": {"score": "N/A"},
+                "legacy": {"exact_match": None, "num_samples": 4388, "status": "ok"},
+                "clean": {"score": 0.8},
+            }
+        )
+        assert ar.unreadable_metrics() == {
+            "named": {"rouge2": None},
+            "scalar": {"score": "N/A"},
+            "legacy": {"exact_match": None},
+        }
+        assert ar.metric_scores() == {"named": {"rouge1": 38.7}, "clean": {"score": 0.8}}
 
 
 _WARMUP = {

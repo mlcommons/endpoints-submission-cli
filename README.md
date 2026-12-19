@@ -490,7 +490,7 @@ validation by the service or reviewers.
 | `point-disclosure-complete` | §8.3 | Every required §8.3 disclosure field is present |
 | `load-pattern` | §6.1 | `load_pattern` is `concurrency` or `agentic_inference`, with a positive level |
 | `streaming-config` | §6.5 | Reports client IPC chunk forwarding; either flag value is accepted and neither proves server streaming |
-| `point-duration` | §6.2 | Steady-state window's issue-time span meets the region minimum: 600 s at concurrency ≤ 32, otherwise 1,200 s, or 2,400 s for agentic (warn) |
+| `point-duration` | §6.2 | Steady-state window's issue-time span meets the minimum for the point's concurrency, independent of region and `c_min_override`: 600 s at concurrency 1–32, otherwise 1,200 s, or 2,400 s for agentic (warn) |
 | `steady-state-valid` | §4.4 | `status`, `verdict` and gating `state` use the spec's vocabulary |
 | `steady-state-consistency` | §4.4 | The reported status agrees with the window it describes |
 | `steady-state-basis` | §4.4 | Which basis supplies the official result; flags fallbacks and drift (warn) |
@@ -510,7 +510,6 @@ validation by the service or reviewers.
 | `seed-runtime-match` | §2.1.1 | The RNG seeds equal the bound set's values |
 | `target-cohort` | §4.6 | `target_cohort` matches `YYYY-MM-C0` / `YYYY-MM-C1` |
 | `seed-set-adoption` | §4.6 | `target_cohort` falls inside the set's four-cohort adoption window |
-| `seed-config-legacy` | §4.6 | v0.7 fallback: seeds == 42 when no `seed_set` is declared |
 | `seed-set-registry` | §4.6 | Warns when the seed-set file itself cannot be read |
 
 ### Speculative decoding (§2.9.4)
@@ -545,8 +544,10 @@ Approval cohorts are recorded per drafter, so future additions can carry later
 cohorts in the same registry.
 
 The published sets ship as data (`src/submission_checker/data/seed_sets.yaml`), mirrored
-from the policies repo's `seedset.yaml`. The file's `cohort-id` is the cohort its sets
-were published for; §4.6's four-cohort adoption window is derived from it. Point
+from the policies repo's `seedset.yaml`. Each set lists its own `cohorts:`, the §4.6
+four-cohort adoption window starting at the cohort it was published for. Older sets stay
+in the file so a submission remains bound to its set. A set without that list gets the
+window derived from the file's `cohort-id`, which names the newest set's cohort. Point
 `--seed-sets FILE` or `$MLPERF_ENDPOINTS_SEED_SETS` at a newer file to check against a
 set published after this release.
 

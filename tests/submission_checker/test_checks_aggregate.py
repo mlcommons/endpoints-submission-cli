@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from submission_checker.models import (
@@ -97,26 +99,51 @@ class TestRunDurationValidator:
             if r.rule == "point-duration"
         )
 
-    def test_out_of_range_concurrency_skipped(self, tmp_path):
-        config = _config(concurrency=9999)
-        run_result = PointResult.model_validate(
-            {"config": config, "summary": _summary(), "yaml_path": tmp_path / "run_9999.yaml"},
-            context={"regions": _REGIONS, "summary_path": tmp_path / "summary.json"},
-        )
-        # run-duration should not appear because concurrency is out of range
-        assert not any(r.rule == "point-duration" for r in run_result._check_results)
-
     @staticmethod
-    def _duration(tmp_path, config, seconds, regions=_REGIONS):
+    def _duration(tmp_path, config, seconds):
         run_result = PointResult.model_validate(
             {
                 "config": config,
                 "summary": _summary(duration_ns=seconds * 1e9),
                 "yaml_path": tmp_path / "point.yaml",
             },
-            context={"regions": regions, "summary_path": tmp_path / "summary.json"},
+            context={"summary_path": tmp_path / "summary.json"},
         )
         return [r for r in run_result._check_results if r.rule == "point-duration"]
+
+    def test_out_of_range_concurrency_still_checked(self, tmp_path):
+        """§6.2 keys on concurrency alone, so a point outside the computed regions —
+        reported separately by ``concurrency-in-range`` — is still held to it."""
+        assert _REGIONS.margin.end < 9999
+        results = self._duration(tmp_path, _config(concurrency=9999), 100)
+        assert results[0].severity == Severity.WARNING
+
+    def test_dedicated_offline_point_checked(self, tmp_path):
+        """§6.2 "applies to the Offline point unchanged", even though a dedicated run's
+        concurrency (the dataset cardinality) routinely sits beyond every region."""
+        config = _config(concurrency=24_576).model_copy(update={"offline": "dedicated"})
+        assert [r.severity for r in self._duration(tmp_path, config, 1_199)] == [Severity.WARNING]
+        assert [r.severity for r in self._duration(tmp_path, config, 1_200)] == [Severity.INFO]
+
+    @pytest.mark.parametrize(
+        ("concurrency", "lp_type", "minimum_s"),
+        [
+            (1, "concurrency", 600),
+            (32, "concurrency", 600),
+            (33, "concurrency", 1_200),
+            (1024, "concurrency", 1_200),
+            (1, "agentic_inference", 600),
+            (32, "agentic_inference", 600),
+            (33, "agentic_inference", 2_400),
+            (1024, "agentic_inference", 2_400),
+        ],
+    )
+    def test_minimum_follows_section_6_2_tables(self, tmp_path, concurrency, lp_type, minimum_s):
+        config = _config(concurrency=concurrency, lp_type=lp_type)
+        (below,) = self._duration(tmp_path, config, minimum_s - 1)
+        (at,) = self._duration(tmp_path, config, minimum_s)
+        assert below.severity == Severity.WARNING
+        assert at.severity == Severity.INFO
 
     @pytest.mark.parametrize(
         ("lp_type", "seconds", "warns"),
@@ -134,25 +161,31 @@ class TestRunDurationValidator:
         assert (results[0].severity == Severity.WARNING) is warns
 
     @pytest.mark.parametrize("lp_type", ["concurrency", "agentic_inference"])
-    def test_ultra_low_is_one_to_32_whatever_c_min(self, tmp_path, lp_type):
-        """§6.2 keys its 600 s row to concurrency 1–32, so a point above C_min but at or
-        below 32 takes it even though it falls outside the computed low-latency band."""
-        regions = compute_regions(1024, 16)
-        assert not regions.low_latency.contains(32)
-        results = self._duration(tmp_path, _config(concurrency=32, lp_type=lp_type), 600, regions)
-        assert results[0].severity != Severity.WARNING
+    @pytest.mark.parametrize("overridden", [False, True])
+    def test_minimum_ignores_region_and_c_min_override(self, tmp_path, lp_type, overridden):
+        """§6.2's own example: concurrency 24 "uses the 1–32 requirements even when
+        ``c_min_override=16`` places it in the Low Concurrency region"."""
+        regions = compute_regions(1024, 16, c_min_overridden=overridden)
+        assert regions.low_concurrency.contains(24)
+        results = self._duration(tmp_path, _config(concurrency=24, lp_type=lp_type), 600)
+        assert results[0].severity == Severity.INFO
+
+    def test_message_names_table_and_tier_not_region(self, tmp_path):
+        (agentic,) = self._duration(
+            tmp_path, _config(concurrency=64, lp_type="agentic_inference"), 100
+        )
+        assert agentic.message.endswith("< minimum 2400000 ms (agentic, concurrency >32)")
+        (legacy,) = self._duration(tmp_path, _config(concurrency=24), 600)
+        assert legacy.message.endswith("meets minimum 600000 ms (Legacy LLM, concurrency 1–32)")
 
     def test_duration_cites_section_6_2(self, tmp_path):
         results = self._duration(tmp_path, _config(concurrency=64), 100)
         assert results[0].spec_ref == "§6.2"
 
-    def test_no_regions_skips(self, tmp_path):
-        config = _config(concurrency=64)
-        run_result = PointResult.model_validate(
-            {"config": config, "summary": _summary(), "yaml_path": tmp_path / "run_64.yaml"},
-            context={"summary_path": tmp_path / "summary.json"},
-        )
-        assert not any(r.rule == "point-duration" for r in run_result._check_results)
+    def test_runs_without_regions(self, tmp_path):
+        """No ``C_max`` means no region boundaries, but §6.2 does not need them."""
+        results = self._duration(tmp_path, _config(concurrency=64), 100)
+        assert [r.severity for r in results] == [Severity.WARNING]
 
 
 @pytest.mark.unit
@@ -830,6 +863,339 @@ class TestAccuracyGateValidator:
         assert not any(
             r.rule == "accuracy-gate" and r.severity == Severity.ERROR for r in ctx._check_results
         )
+
+    @staticmethod
+    def _report(entries: dict[str, dict], native: bool) -> AccuracyResult:
+        """*entries* as a legacy keyed report, or as the client's native list.
+
+        The client's native entries name the sample fields ``unit_samples`` and
+        ``num_repeats``; the legacy keyed form used ``num_samples`` and ``n_repeats``.
+        """
+        if not native:
+            return AccuracyResult.model_validate(entries)
+        renamed = {"num_samples": "unit_samples", "n_repeats": "num_repeats"}
+        return AccuracyResult.model_validate(
+            {
+                "accuracy_scores": [
+                    {"dataset_name": name, **{renamed.get(k, k): v for k, v in entry.items()}}
+                    for name, entry in entries.items()
+                ]
+            }
+        )
+
+    @pytest.mark.parametrize("native", [False, True])
+    @pytest.mark.parametrize("timing_metadata", [{}, {"osl_tokenize_s": 19.085}])
+    def test_null_dataset_score_rejects_incomplete_aggregate(
+        self, tmp_path, native, timing_metadata
+    ):
+        # Even if the other datasets score perfectly, an unscored dataset must
+        # not disappear from the composite score or turn timing data into metrics.
+        entries = {
+            "aime25::gptoss": {"num_samples": 30, "n_repeats": 8, "score": 1.0},
+            "gpqa::gptoss": {"num_samples": 198, "n_repeats": 5, "score": 1.0},
+            "livecodebench::gptoss": {
+                "num_samples": 1055,
+                "n_repeats": 3,
+                "score": None,
+                **timing_metadata,
+            },
+        }
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, native), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert any(
+            r.severity == Severity.ERROR and "livecodebench::gptoss" in r.message for r in gates
+        )
+        assert not any(r.severity == Severity.INFO for r in gates)
+
+    @pytest.mark.parametrize("native", [False, True])
+    @pytest.mark.parametrize("timing_metadata", [{}, {"osl_tokenize_s": 19.085}])
+    def test_null_inline_score_does_not_block_accuracy_gate(
+        self, tmp_path, native, timing_metadata
+    ):
+        # The inline entry is the performance run's own score, not an accuracy run
+        # (§4.3), so a null there must neither raise the unscored error nor stop the
+        # accuracy datasets from being gated.
+        entries = {
+            "aime25::gptoss": {"num_samples": 30, "n_repeats": 8, "score": 1.0},
+            "gpqa::gptoss": {"num_samples": 198, "n_repeats": 5, "score": 1.0},
+            "livecodebench::gptoss": {"num_samples": 1055, "n_repeats": 3, "score": 1.0},
+            "performance": {
+                "num_samples": 6396,
+                "n_repeats": 1,
+                "score": None,
+                "dataset_type": "performance",
+                **timing_metadata,
+            },
+        }
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, native), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "exact_match" in r.message for r in gates)
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_incomplete_dataset_score_rejects_aggregate(self, tmp_path, native):
+        # DeepSeek-R1 with LiveCodeBench unscored: the client still writes the text
+        # subsets' score, which would pass on its own, and marks it `complete: false`.
+        entries = {"deepseek_r1_accuracy": {"num_samples": 4388, "score": 85.0, "complete": False}}
+        ctx = _model_ctx(
+            tmp_path,
+            accuracy_result=self._report(entries, native),
+            model_name="deepseek_r1-torch-fp4",
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert any(
+            r.severity == Severity.ERROR
+            and "incomplete" in r.message
+            and "deepseek_r1_accuracy" in r.message
+            for r in gates
+        )
+        assert not any(r.severity == Severity.INFO for r in gates)
+
+    def test_incomplete_dataset_named_alone_among_complete_ones(self, tmp_path):
+        entries = {
+            "aime25::gptoss": {"num_samples": 30, "score": 1.0, "complete": True},
+            "gpqa::gptoss": {"num_samples": 198, "score": 1.0, "complete": True},
+            "livecodebench::gptoss": {"num_samples": 1055, "score": 1.0, "complete": False},
+        }
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        errors = [
+            r
+            for r in ctx._check_results
+            if r.rule == "accuracy-gate" and r.severity == Severity.ERROR
+        ]
+        assert len(errors) == 1
+        assert "livecodebench::gptoss" in errors[0].message
+        assert "aime25::gptoss" not in errors[0].message
+        assert "gpqa::gptoss" not in errors[0].message
+
+    def test_null_and_incomplete_score_reported_once_as_unscored(self, tmp_path):
+        # The client sets `complete: false` on a null score too; one error is enough.
+        entries = {"deepseek_r1_accuracy": {"num_samples": 4388, "score": None, "complete": False}}
+        ctx = _model_ctx(
+            tmp_path,
+            accuracy_result=self._report(entries, True),
+            model_name="deepseek_r1-torch-fp4",
+        )
+        errors = [
+            r
+            for r in ctx._check_results
+            if r.rule == "accuracy-gate" and r.severity == Severity.ERROR
+        ]
+        assert len(errors) == 1
+        assert "null score" in errors[0].message
+
+    @pytest.mark.parametrize("complete", [True, None])
+    def test_complete_or_absent_flag_still_gated(self, tmp_path, complete):
+        # `complete: true`, or no flag at all (older clients), is gated as before.
+        flag = {} if complete is None else {"complete": complete}
+        entries = {"deepseek_r1_accuracy": {"num_samples": 4388, "score": 85.0, **flag}}
+        ctx = _model_ctx(
+            tmp_path,
+            accuracy_result=self._report(entries, True),
+            model_name="deepseek_r1-torch-fp4",
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "exact_match" in r.message for r in gates)
+
+    def test_incomplete_inline_score_does_not_block_accuracy_gate(self, tmp_path):
+        # The inline entry is not an accuracy run (§4.3), so its flag is not gated here.
+        entries = {
+            "aime25::gptoss": {"num_samples": 30, "n_repeats": 8, "score": 1.0},
+            "gpqa::gptoss": {"num_samples": 198, "n_repeats": 5, "score": 1.0},
+            "livecodebench::gptoss": {"num_samples": 1055, "n_repeats": 3, "score": 1.0},
+            "performance": {
+                "num_samples": 6396,
+                "score": 0.5,
+                "complete": False,
+                "dataset_type": "performance",
+            },
+        }
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+
+    @staticmethod
+    def _gptoss_with_inline(accuracy_score: float, inline_score: float) -> dict[str, dict]:
+        """gpt-oss accuracy datasets plus the inline entry, at the client's run shape."""
+        return {
+            "aime25::gptoss": {"num_samples": 30, "n_repeats": 8, "score": accuracy_score},
+            "gpqa::gptoss": {"num_samples": 198, "n_repeats": 5, "score": accuracy_score},
+            "livecodebench::gptoss": {
+                "num_samples": 1055,
+                "n_repeats": 3,
+                "score": accuracy_score,
+            },
+            "performance": {
+                "num_samples": 6396,
+                "n_repeats": 1,
+                "score": inline_score,
+                "dataset_type": "performance",
+            },
+        }
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_low_inline_score_does_not_sink_the_accuracy_mean(self, tmp_path, native):
+        # Averaged in, 0.50 over 6396 samples would pull 85% down to about 56%.
+        entries = self._gptoss_with_inline(accuracy_score=0.85, inline_score=0.50)
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, native), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "= 85.0000" in r.message for r in gates)
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_high_inline_score_does_not_lift_a_failing_mean(self, tmp_path, native):
+        # Averaged in, 1.0 over 6396 samples would lift 70% above the 82.30% threshold.
+        entries = self._gptoss_with_inline(accuracy_score=0.70, inline_score=1.0)
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, native), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert any(r.severity == Severity.ERROR and "= 70.0000" in r.message for r in gates)
+
+    def test_inline_samples_are_not_counted_as_accuracy_samples(self, tmp_path):
+        # Without repeats the accuracy datasets issue 1283 < 4395; the inline entry's
+        # 6396 must not make up the difference.
+        entries = self._gptoss_with_inline(accuracy_score=0.85, inline_score=0.85)
+        for name in ("aime25::gptoss", "gpqa::gptoss", "livecodebench::gptoss"):
+            del entries[name]["n_repeats"]
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        sc = [r for r in ctx._check_results if r.rule == "accuracy-sample-count"]
+        assert len(sc) == 1
+        assert sc[0].severity == Severity.ERROR
+        assert "1283" in sc[0].message and "across 3 datasets" in sc[0].message
+
+    def test_inline_only_point_is_not_gated_as_accuracy(self, tmp_path):
+        entries = {"performance": self._gptoss_with_inline(0.85, 0.50)["performance"]}
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        assert not any(
+            r.rule in ("accuracy-gate", "accuracy-sample-count") for r in ctx._check_results
+        )
+
+    @pytest.mark.parametrize("score", [float("nan"), "nan", float("inf"), float("-inf")])
+    def test_non_finite_score_rejects_aggregate(self, tmp_path, score):
+        entries = {"deepseek_r1_accuracy": {"num_samples": 4388, "score": score}}
+        ctx = _model_ctx(
+            tmp_path,
+            accuracy_result=self._report(entries, True),
+            model_name="deepseek_r1-torch-fp4",
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert [r.severity for r in gates] == [Severity.ERROR]
+        assert "non-finite" in gates[0].message and "deepseek_r1_accuracy" in gates[0].message
+
+    def test_nan_as_the_client_writes_it_rejects_aggregate(self, tmp_path):
+        # The client writes accuracy_results.json with json.dumps, which emits a float
+        # NaN as the bare literal `NaN`; json.loads reads it back as float("nan").
+        text = (
+            '{"accuracy_scores": [{"dataset_name": "deepseek_r1_accuracy", "score": NaN,'
+            ' "unit_samples": 4388, "num_repeats": 1, "total_samples": 4388,'
+            ' "complete": true, "dataset_type": "accuracy"}]}'
+        )
+        ctx = _model_ctx(
+            tmp_path,
+            accuracy_result=AccuracyResult.model_validate(json.loads(text)),
+            model_name="deepseek_r1-torch-fp4",
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert any(r.severity == Severity.ERROR and "non-finite" in r.message for r in gates)
+        assert not any(r.severity == Severity.INFO for r in gates)
+
+    def test_rouge_nan_string_rejects_aggregate(self, tmp_path):
+        # RougeScorer formats each metric as a string; an empty set gives "nan".
+        ar = AccuracyResult(
+            {
+                "cnn_dailymail::llama3_8b": {
+                    "num_samples": 13368,
+                    "score": {"rouge1": "nan", "rouge2": "15.9", "rougeL": "nan"},
+                }
+            }
+        )
+        ctx = _model_ctx(tmp_path, accuracy_result=ar, model_name="Llama-3_1-8B-Instruct")
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert [r.severity for r in gates] == [Severity.ERROR]
+        assert "rouge1=nan" in gates[0].message and "rougeL=nan" in gates[0].message
+        assert "rouge2" not in gates[0].message
+
+    def test_non_finite_inline_score_does_not_block_accuracy_gate(self, tmp_path):
+        entries = self._gptoss_with_inline(accuracy_score=0.85, inline_score=float("nan"))
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "= 85.0000" in r.message for r in gates)
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_null_named_metric_rejects_aggregate(self, tmp_path, native):
+        # The other two datasets would carry the mean on their own.
+        entries = {
+            "aime25::gptoss": {"num_samples": 30, "score": {"exact_match": 1.0}},
+            "gpqa::gptoss": {"num_samples": 198, "score": {"exact_match": 1.0}},
+            "livecodebench::gptoss": {"num_samples": 1055, "score": {"exact_match": None}},
+        }
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, native), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert [r.severity for r in gates] == [Severity.ERROR]
+        assert "livecodebench::gptoss (exact_match=null)" in gates[0].message
+        assert "aime25" not in gates[0].message
+
+    def test_null_metric_on_legacy_entry_rejects_aggregate(self, tmp_path):
+        # No `score` key: the metric sits on the entry itself.
+        ar = AccuracyResult({"deepseek_r1_accuracy": {"num_samples": 4388, "exact_match": None}})
+        ctx = _model_ctx(tmp_path, accuracy_result=ar, model_name="deepseek_r1-torch-fp4")
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert [r.severity for r in gates] == [Severity.ERROR]
+        assert "deepseek_r1_accuracy (exact_match=null)" in gates[0].message
+
+    def test_non_numeric_scalar_score_rejects_aggregate(self, tmp_path):
+        ar = AccuracyResult({"deepseek_r1_accuracy": {"num_samples": 4388, "score": "N/A"}})
+        ctx = _model_ctx(tmp_path, accuracy_result=ar, model_name="deepseek_r1-torch-fp4")
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert [r.severity for r in gates] == [Severity.ERROR]
+        assert "deepseek_r1_accuracy (score='N/A')" in gates[0].message
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            # tokens_per_sample is not gated for deepseek-r1.
+            {"num_samples": 4388, "score": {"exact_match": 85.0, "tokens_per_sample": None}},
+            # A legacy entry's other fields may be bookkeeping.
+            {"num_samples": 4388, "exact_match": 85.0, "note": None},
+        ],
+    )
+    def test_null_ungated_field_is_not_reported(self, tmp_path, entry):
+        ar = AccuracyResult({"deepseek_r1_accuracy": entry})
+        ctx = _model_ctx(tmp_path, accuracy_result=ar, model_name="deepseek_r1-torch-fp4")
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "exact_match" in r.message for r in gates)
+
+    def test_null_named_inline_metric_does_not_block_accuracy_gate(self, tmp_path):
+        entries = self._gptoss_with_inline(accuracy_score=0.85, inline_score=0.85)
+        entries["performance"]["score"] = {"exact_match": None}
+        ctx = _model_ctx(
+            tmp_path, accuracy_result=self._report(entries, True), model_name="gpt-oss-120b"
+        )
+        gates = [r for r in ctx._check_results if r.rule == "accuracy-gate"]
+        assert not any(r.severity == Severity.ERROR for r in gates)
+        assert any(r.severity == Severity.INFO and "= 85.0000" in r.message for r in gates)
 
     def test_multidataset_sample_count_is_summed(self, tmp_path):
         ctx = _model_ctx(
