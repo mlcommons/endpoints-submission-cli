@@ -120,17 +120,30 @@ class NodesUsed(BaseModel):
 
 
 class DpShortfall(BaseModel):
-    """§8.3's ``dp_shortfall``: a point run at fewer replicas than §4.5.3's formula gives.
+    """§8.3's ``dp_shortfall``: a node type left with room for another worker (§4.5.3).
 
-    §8.3 lists what it declares — "the ``DP`` actually run, the ``DP`` the formula gives,
-    and the reason" — but not the key names, so these are this checker's.
+    §8.3 lists what it declares — for each such node set, "the accelerators engaged,
+    the accelerators provisioned, and the reason" — but not the key names, so these are
+    this checker's. ``dp_shortfall`` is one entry, or a list with one per node type,
+    each naming its ``system_node_ensemble_id``; a sole entry may leave it out.
+
+    The older form, ``dp_actual`` and ``dp_formula`` (the ``DP`` run and the ``DP``
+    ``floor(A_provisioned / A_replica)`` gives), is still accepted for a single role.
     """
 
     model_config = ConfigDict(extra="allow")
 
-    dp_actual: int
-    dp_formula: int
     reason: str = Field(min_length=1)
+    system_node_ensemble_id: int | None = None
+    accelerators_engaged: int | None = None
+    accelerators_provisioned: int | None = None
+    dp_actual: int | None = None
+    dp_formula: int | None = None
+
+    @property
+    def states_accelerators(self) -> bool:
+        """Whether this entry uses §8.3's form, the accelerators engaged and provisioned."""
+        return self.accelerators_engaged is not None or self.accelerators_provisioned is not None
 
 
 class RuntimeSettings(BaseModel):
@@ -255,8 +268,8 @@ class PointConfig(BaseModel):
         target_cohort: Cohort this submission targets, ``YYYY-MM-C0`` or ``…-C1``.
         nodes_used: §4.5.3's per-point node declaration, by node type. Absent means
             the point is normalised by the system's full provisioned power.
-        dp_shortfall: §4.5.3's declaration that a point ran fewer data-parallel
-            replicas than would fit, and why.
+        dp_shortfall: §4.5.3's declaration that a node type was left with room for
+            another worker, and why. One entry, or one per node type.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -291,7 +304,7 @@ class PointConfig(BaseModel):
 
     # §8.3 / §4.5.3 per-point power normalisation; documented under Attributes above.
     nodes_used: list[NodesUsed] | None = None
-    dp_shortfall: DpShortfall | None = None
+    dp_shortfall: DpShortfall | list[DpShortfall] | None = None
 
     # §8.1 / §9.1, absent from §8.3's table — see _REQUIRED_UNDOCUMENTED_FIELDS.
     shared_src: str | None = None

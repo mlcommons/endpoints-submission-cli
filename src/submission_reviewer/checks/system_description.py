@@ -11,8 +11,11 @@ where the description disagrees with itself or with the rest of the submission:
   ``node_config`` or the notes that ``accelerator_info`` does not list, or a count such
   as ``8x H100`` that matches no node type.
 - **Framework without code**: a ``serving_framework`` with no matching ``src/<impl>/``.
-- **Parallelism beyond the hardware**: ``TP × PP × DP`` larger than the accelerators
-  the system declares, or a ``config_summary`` text naming different degrees.
+- **Parallelism beyond the hardware**: for an older bundle's SUT-wide parallelism,
+  ``TP × PP × DP`` larger than the accelerators the system declares, or a
+  ``config_summary`` text naming different degrees. A description that declares
+  ``serving_roles`` (§8.2) is left to the checker's "Serving roles" rule, which already
+  rejects workers that need more accelerators than their node type holds.
 - **``system_size``** naming accelerator or node counts the node types do not add up to.
 - **``system_power.json``** describing different accelerators, counts or nodes than
   ``system_desc.json``. §9.1 already reconciles cooling and node-set IDs.
@@ -327,7 +330,7 @@ def _parallelism(label: str, curve: Curve) -> list[Finding]:
     text_mismatch: list[str] = []
     for point in curve.points:
         desc = point.system_desc
-        if desc is None:
+        if desc is None or any(n.serving_roles is not None for n in desc.node_types):
             continue
         degrees = {
             "TP": _degree(desc, "tensor_parallel"),

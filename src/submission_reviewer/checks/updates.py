@@ -43,11 +43,15 @@ _PER_POINT_DESC = frozenset(
         "expert_parallel",
         "data_parallel",
         "disaggregated",
+        "serving_roles",
         "batch",
         "config_summary",
         "config_summary_notes",
     }
 )
+#: §8.2 fields inside each ``node_types`` entry that vary per point: the node type's
+#: ``serving_roles`` and the ``config_summary`` that concatenates them.
+_PER_POINT_NODE_DESC = frozenset({"serving_roles", "config_summary"})
 #: system_desc.json fields that belong to one frontier (§5.4, §8.2), not to the
 #: hardware, so they are compared on every curve rather than once per system.
 _FRONTIER_DESC = frozenset({"max_supported_concurrency", "c_min_override"})
@@ -153,7 +157,24 @@ def _desc_dump(desc: SystemDescription, frontier: bool) -> dict[str, object]:
     """The fields compared once per system, or with *frontier* those of one curve."""
     if frontier:
         return desc.model_dump(mode="json", include=set(_FRONTIER_DESC))
-    return desc.model_dump(mode="json", exclude=set(_PER_POINT_DESC | _FRONTIER_DESC))
+    data = desc.model_dump(mode="json", exclude=set(_PER_POINT_DESC | _FRONTIER_DESC))
+    for node in data.get("node_types") or []:
+        if isinstance(node, dict):
+            for key in _PER_POINT_NODE_DESC:
+                node.pop(key, None)
+    return data
+
+
+def _per_point_dump(desc: SystemDescription) -> dict[str, object]:
+    """The per-point deployment fields, at the top level and inside each node type."""
+    data = desc.model_dump(mode="json", include=set(_PER_POINT_DESC))
+    nodes = desc.model_dump(mode="json").get("node_types") or []
+    data["node_types"] = [
+        {k: v for k, v in node.items() if k in _PER_POINT_NODE_DESC}
+        for node in nodes
+        if isinstance(node, dict)
+    ]
+    return data
 
 
 def _system_changes(
@@ -310,8 +331,8 @@ def _config_changes(before: Point, after: Point) -> list[tuple[str, str]]:
             if not path.startswith(_RERUN_NOISE)
         ]
     if before.system_desc is not None and after.system_desc is not None:
-        old = before.system_desc.model_dump(mode="json", include=set(_PER_POINT_DESC))
-        new = after.system_desc.model_dump(mode="json", include=set(_PER_POINT_DESC))
+        old = _per_point_dump(before.system_desc)
+        new = _per_point_dump(after.system_desc)
         changes += [
             (f"system_desc {path}", change)
             for path, change in _diff(old, new)

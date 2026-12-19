@@ -28,6 +28,7 @@ __all__ = [
     "DatasetAccuracyScores",
     "Division",
     "NodeType",
+    "ServingRole",
     "SystemAvailabilityStatus",
     "SystemDescription",
 ]
@@ -98,6 +99,26 @@ class ConfigSummary(BaseModel):
 _ConfigSummaryStr = Annotated[str, StringConstraints(min_length=4)]
 
 
+class ServingRole(BaseModel):
+    """One serving role's workers on a node type — an entry of §8.2's ``serving_roles``.
+
+    ``worker_count × accelerators_per_worker`` is what §4.5.3 counts; the parallelism
+    degrees are disclosure, describing how one worker is partitioned. Their shape is
+    checked by §9.1's "Serving roles" row (``read_deployment``), not here, so that a
+    malformed role is reported as that rule rather than as an unparseable description.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    worker_count: Any = None
+    accelerators_per_worker: Any = None
+    tensor_parallel: Any = None
+    pipeline_parallel: Any = None
+    expert_parallel: Any = None
+    context_parallel: Any = None
+    data_parallel: Any = None
+
+
 class NodeType(BaseModel):
     """Per-node hardware and software configuration (§8.2.1)."""
 
@@ -154,15 +175,11 @@ class NodeType(BaseModel):
             data = {**data, "accelerator_info": [flat]}
         return data
 
-    # §8.2.1 declares the deployment configuration per node type: a heterogeneous SUT
-    # may partition differently on each, and §4.5.3's node-count declaration is per
-    # node type and must agree with these. Older bundles carry them at the top level
-    # of the system description instead; both placements are read.
-    disaggregated: bool | None = None
-    expert_parallel: int | None = None
-    tensor_parallel: int | None = None
-    pipeline_parallel: int | None = None
-    data_parallel: int | None = None
+    # §8.2 declares each node type's model workers per serving role (``aggregated``, or
+    # ``prefill`` and ``decode``), and that node type's ``config_summary`` beside them.
+    # Both vary per point. ``Any`` for the mapping too: a malformed one is §9.1's
+    # "Serving roles" failure, reported by ``read_deployment``.
+    serving_roles: dict[str, ServingRole] | Any = None
     config_summary: ConfigSummary | _ConfigSummaryStr | None = None
 
     @model_validator(mode="after")
@@ -248,7 +265,9 @@ class SystemDescription(BaseModel):
 
     # Deployment configuration, absorbed into §8.2 when policies PR #119 removed
     # run_metadata.json. Optional for now: no submission in the corpus predates the
-    # move, so requiring them would reject every existing bundle.
+    # move, so requiring them would reject every existing bundle. The parallelism fields
+    # and ``disaggregated`` are retired: §8.2 now declares workers per node type in
+    # ``serving_roles``. Older bundles still carry them here, and they are still read.
     node_config: str | None = None
     config_summary: ConfigSummary | _ConfigSummaryStr | None = None
     config_summary_notes: str | None = None

@@ -691,6 +691,20 @@ def _set_parallelism(root: Path, point: int | None = None, **values: Any) -> Non
     _rewrite_desc(root, lambda d: d["config_summary"].update(values), point)
 
 
+def _set_roles(root: Path, point: int | None = None, **roles: tuple[int, int]) -> None:
+    """Declare §8.2's ``serving_roles`` on the fixture's one node type, dropping the
+    retired top-level parallelism: ``role=(worker_count, accelerators_per_worker)``."""
+
+    def edit(d: dict[str, Any]) -> None:
+        d.pop("config_summary", None)
+        d["node_types"][0]["serving_roles"] = {
+            role: {"worker_count": count, "accelerators_per_worker": size}
+            for role, (count, size) in roles.items()
+        }
+
+    _rewrite_desc(root, edit, point)
+
+
 def _rewrite_point(root: Path, point: int, edit) -> None:
     path = root / "results" / "acme_h100x8_001" / "llama3_1-8b" / f"r{point}" / "point.yaml"
     data = yaml.safe_load(path.read_text())
@@ -963,7 +977,7 @@ class TestMaximalEngagement:
         root = _copy(tmp_path)
         _set_parallelism(root, 16, tensor_parallel=4, data_parallel=1)
         errors = _hits(SubmissionChecker(root).run(), "maximal-engagement", Severity.ERROR)
-        assert errors and "floor(8 / 4) = 2" in errors[0].message
+        assert errors and "4 of 8 accelerators engaged leaves 4" in errors[0].message
 
     def test_declared_shortfall_is_left_to_peer_review(self, tmp_path: Path) -> None:
         root = _copy(tmp_path)
@@ -989,7 +1003,7 @@ class TestMaximalEngagement:
             lambda d: d.update(dp_shortfall={"dp_actual": 1, "dp_formula": 2, "reason": "x"}),
         )
         errors = _hits(SubmissionChecker(root).run(), "maximal-engagement", Severity.ERROR)
-        assert errors and "runs DP 1 of floor(8 / 2) = 4" in errors[0].message
+        assert errors and "declares DP 1 of 2, but the point engages 2 of 8" in errors[0].message
 
     def test_more_than_provisioned_is_rejected(self, tmp_path: Path) -> None:
         root = _copy(tmp_path)
@@ -1017,6 +1031,104 @@ class TestMaximalEngagement:
         report = SubmissionChecker(root).run()
         warnings = _hits(report, "maximal-engagement", Severity.WARNING)
         assert warnings and "declares no" in warnings[0].message
+
+
+@pytest.mark.unit
+class TestServingRoles:
+    """§8.2's ``serving_roles``: §9.1's "Serving roles" row, and §4.5.3's accounting by it."""
+
+    def test_older_bundles_warn_but_are_still_checked(self) -> None:
+        """The fixtures declare the retired top-level parallelism."""
+        report = SubmissionChecker(TEST_SUBMISSIONS / "valid_standardized").run()
+        assert _hits(report, "serving-roles", Severity.WARNING)
+        assert _hits(report, "maximal-engagement", Severity.INFO)
+
+    def test_aggregated_roles_pass(self, tmp_path: Path) -> None:
+        root = _copy(tmp_path)
+        _set_roles(root, aggregated=(1, 8))
+        report = SubmissionChecker(root).run()
+        assert not report.errors, [r.message for r in report.errors]
+        assert _hits(report, "serving-roles", Severity.INFO)
+        hits = _hits(report, "maximal-engagement")
+        assert hits and all(r.severity == Severity.INFO for r in hits)
+        assert "node type 0: 1 × 8 = 8 of 8" in hits[0].message
+
+    def test_prefill_and_decode_sharing_a_node_pass(self, tmp_path: Path) -> None:
+        """Disaggregated serving is checked, not left to peer review: 2 × 1 + 3 × 2 = 8."""
+        root = _copy(tmp_path)
+        _set_roles(root, prefill=(2, 1), decode=(3, 2))
+        report = SubmissionChecker(root).run()
+        assert not report.errors, [r.message for r in report.errors]
+        assert "2 × 1 + 3 × 2 = 8 of 8" in _hits(report, "maximal-engagement")[0].message
+
+    def test_room_for_a_worker_of_any_role_is_a_shortfall(self, tmp_path: Path) -> None:
+        """One accelerator left over is room for another single-accelerator prefill worker."""
+        root = _copy(tmp_path)
+        _set_roles(root, 16, prefill=(1, 1), decode=(3, 2))
+        errors = _hits(SubmissionChecker(root).run(), "maximal-engagement", Severity.ERROR)
+        assert errors and "leaves 1, room for another 1-accelerator worker" in errors[0].message
+
+    def test_shortfall_declared_by_accelerators(self, tmp_path: Path) -> None:
+        root = _copy(tmp_path)
+        _set_roles(root, 16, prefill=(1, 1), decode=(3, 2))
+        _rewrite_point(
+            root,
+            16,
+            lambda d: d.update(
+                dp_shortfall=[
+                    {
+                        "system_node_ensemble_id": 0,
+                        "accelerators_engaged": 7,
+                        "accelerators_provisioned": 8,
+                        "reason": "host memory binds",
+                    }
+                ]
+            ),
+        )
+        report = SubmissionChecker(root).run()
+        assert not _hits(report, "maximal-engagement", Severity.ERROR)
+        warnings = _hits(report, "maximal-engagement", Severity.WARNING)
+        assert warnings and "host memory binds" in warnings[0].message
+
+    def test_shortfall_figures_must_match(self, tmp_path: Path) -> None:
+        root = _copy(tmp_path)
+        _set_roles(root, 16, prefill=(1, 1), decode=(3, 2))
+        _rewrite_point(
+            root,
+            16,
+            lambda d: d.update(
+                dp_shortfall={
+                    "accelerators_engaged": 6,
+                    "accelerators_provisioned": 8,
+                    "reason": "x",
+                }
+            ),
+        )
+        errors = _hits(SubmissionChecker(root).run(), "maximal-engagement", Severity.ERROR)
+        assert errors and "declares 6 of 8 accelerators engaged" in errors[0].message
+
+    def test_nodes_used_must_hold_the_workers(self, tmp_path: Path) -> None:
+        """Three 8-accelerator nodes; 2 × 8 accelerators of workers need at least 2."""
+        root = _copy(tmp_path)
+        _three_nodes(root)
+        _set_roles(root, aggregated=(3, 8))
+        _set_roles(root, 16, aggregated=(2, 8))
+        _rewrite_point(
+            root, 16, lambda d: d.update(nodes_used=[{"system_node_ensemble_id": 0, "nodes": 1}])
+        )
+        report = SubmissionChecker(root).run()
+        errors = _hits(report, "nodes-used", Severity.ERROR)
+        assert errors and "node type 0: the declared nodes hold 8 accelerators" in errors[0].message
+        assert "(2 × 8) engage 16" in errors[0].message
+
+    def test_malformed_roles_are_rejected(self, tmp_path: Path) -> None:
+        root = _copy(tmp_path)
+        _set_roles(root, 16, prefill=(2, 4))
+        report = SubmissionChecker(root).run()
+        errors = _hits(report, "serving-roles", Severity.ERROR)
+        assert errors and "no decode workers" in errors[0].message
+        # Nothing is accounted from a deployment that did not validate.
+        assert not [r for r in _hits(report, "maximal-engagement") if r.path.parent.name == "r16"]
 
 
 @pytest.mark.unit
