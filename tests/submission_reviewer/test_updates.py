@@ -347,6 +347,33 @@ def test_run_configuration_changes(repo) -> None:
     assert "tps_utilization" not in found.detail
 
 
+def test_serving_roles_are_run_configuration_not_system_identity(repo) -> None:
+    """§8.2's ``serving_roles`` sit inside ``node_types`` but vary per point."""
+    repo_dir, root, _ = repo
+
+    def declare(desc: dict[str, Any]) -> None:
+        desc["node_types"][0]["serving_roles"] = {
+            "aggregated": {"worker_count": 1, "accelerators_per_worker": 8}
+        }
+
+    _each_desc(root, declare)
+    base = _commit(repo_dir, "Declare serving roles")
+
+    def retune(desc: dict[str, Any]) -> None:
+        desc["node_types"][0]["serving_roles"] = {
+            "prefill": {"worker_count": 2, "accelerators_per_worker": 1},
+            "decode": {"worker_count": 3, "accelerators_per_worker": 2},
+        }
+
+    _edit_json(root / _CURVE / "r256" / "system_desc.json", retune)
+    _commit(repo_dir, "Disaggregate one point")
+    report = review(root, base_ref=base)
+    assert not titled(report, "Other system description edits")
+    assert not titled(report, "System changed since submission")
+    (found,) = titled(report, "Run configuration changed")
+    assert "r256: `system_desc node_types[0].serving_roles" in found.detail
+
+
 def test_power_descriptor_change(repo) -> None:
     repo_dir, root, base = repo
 

@@ -285,23 +285,31 @@ maximal-engagement:
   title: Maximal engagement
   spec: §4.5.3
   messages:
-    warn: '{label}: system_desc.json declares no tensor/pipeline/expert/data parallelism, so §4.5.3''s
+    warn: '{label}: system_desc.json declares no serving_roles and no parallelism, so §4.5.3''s
       engagement cannot be checked'
-    warn-2: '{label}: disaggregated serving — §4.5.3''s A_replica = TP × PP × EP does not describe a prefill/decode
-      split, so engagement is left to peer review'
-    warn-3: '{label}: accelerators per node are not known for every node set, so A_provisioned cannot
-      be derived'
-    fail: '{label}: TP, PP, EP and DP must each be at least 1'
-    fail-2: '{label}: DP {dp} × A_replica {a_replica} = {value} accelerators, more than the {a_prov} provisioned
-      ({formula})'
-    fail-3: '{label}: DP {dp} is below {formula}, and the point declares no dp_shortfall (§8.3)'
-    fail-4: '{label}: dp_shortfall declares DP {dp_actual} of {dp_formula}, but the point runs DP {dp}
-      of {formula}'
-    warn-5: '{label}: DP {dp} below {formula}, declared as a shortfall: {reason!r} — subject to Methodology
-      objection at peer review'
-    pass: '{label}: DP {dp} = {formula}, engaging {engaged} of {a_prov}'
-    shortfall-unneeded: '{label}: DP {dp} = {formula}, engaging {engaged} of {a_prov}; dp_shortfall is
-      declared but there is no shortfall'
+    warn-2: '{label}: disaggregated serving declared with the retired top-level parallelism fields,
+      which cannot say how many prefill and decode workers run; declare serving_roles (§8.2) so
+      engagement can be checked'
+    warn-3: '{label}: {where}: accelerators per node are not known for every node set, so
+      A_provisioned cannot be derived'
+    no-set: '{label}: {where} has no node set in system_power.json, so its engagement cannot be
+      checked'
+    fail: '{label}: {where}: TP, PP, EP and DP must each be at least 1'
+    fail-2: '{label}: {where}: {expression} = {used} accelerators, more than the {a_prov} provisioned'
+    fail-3: '{label}: {where}: {expression} = {used} of {a_prov} accelerators engaged leaves {spare},
+      room for another {smallest}-accelerator worker, and the point declares no dp_shortfall (§8.3)'
+    fail-4: '{label}: {where}: dp_shortfall declares {declared}, but the point engages {used} of
+      {a_prov} accelerators'
+    warn-5: '{label}: {where}: {used} of {a_prov} accelerators engaged, declared as a shortfall:
+      {reason!r} — subject to Methodology objection at peer review'
+    pass: '{label}: {where}: {expression} = {used} of {a_prov} accelerators engaged; the {spare}
+      left cannot hold another worker'
+    shortfall-unneeded: '{label}: {where}: {expression} = {used} of {a_prov} accelerators engaged;
+      dp_shortfall is declared but there is no shortfall'
+    declared-engaged: '{engaged} of {provisioned} accelerators engaged'
+    declared-dp: DP {dp_actual} of {dp_formula}
+    declared-nothing: neither accelerators_engaged and accelerators_provisioned nor, for a single
+      role, dp_actual and dp_formula
 measurement-points-present:
   title: Point configuration present
   spec: §1
@@ -397,13 +405,14 @@ nodes-used:
   spec: §4.5.3
   messages:
     pass: nodes_used {summary}
-    warn: nodes_used declares more nodes than the point engages ({detail}); §4.5.3 rounds up from the
-      accelerators engaged, and the extra nodes only raise this point's denominator
+    warn: nodes_used declares more nodes than the point engages ({detail}); §4.5.3 needs no more
+      than the accelerators engaged rounded up to whole nodes, and the extra nodes only raise this
+      point's denominator
     fail: '{problems}'
-    capacity-short: the declared nodes hold {capacity} accelerators, but the point's parallelism (DP {dp}
-      × TP×PP×EP {replica}) engages {used}
-    nodes-needed: ceil({used} / {per_node}) = {needed} nodes
-    fewer-nodes: '{used} accelerators fit in fewer nodes'
+    capacity-short: '{where}: the declared nodes hold {capacity} accelerators, but its workers
+      ({expression}) engage {used}'
+    nodes-needed: '{where}: ceil({used} / {per_node}) = {needed} nodes'
+    fewer-nodes: '{where}: {used} accelerators fit in fewer nodes'
     system-node-ensemble-id: system_node_ensemble_id {ensemble} is declared twice
     system-node-ensemble-id-2: system_node_ensemble_id {ensemble} matches {matches_count} node sets in
       system_power.json; it must resolve to exactly one
@@ -678,6 +687,29 @@ seed-set-registry:
   spec: §4.6
   messages:
     unavailable: '{detail}'
+serving-roles:
+  title: Serving roles
+  spec: §8.2
+  messages:
+    pass: 'serving_roles: {summary}'
+    fail: '{problems}'
+    legacy: parallelism is declared with the retired top-level fields; §8.2 now declares workers per
+      node type in serving_roles, read here as one aggregated role for the whole SUT
+    absent: system_desc.json declares no serving_roles; §8.2 declares each node type's workers there,
+      and §4.5.3's engagement cannot be checked without them
+    missing: '{where} declares no serving_roles; once one node type does, every node type must (an
+      empty object for one that hosts no model worker)'
+    not-object: '{where}: serving_roles must be an object keyed by role'
+    unknown-role: '{where}: role {role!r} is not aggregated, prefill or decode'
+    role-not-object: '{where}: role {role!r} must be an object'
+    not-positive: '{where}: role {role!r}: {fields} must be a positive whole number'
+    over-hardware: '{where}: {expression} = {used} accelerators, more than its {nodes} nodes × {per_node}
+      = {held} hold'
+    mixed: the SUT declares both aggregated and disaggregated (prefill/decode) roles; it must be one or
+      the other
+    half-split: the SUT declares {present} workers but no {missing} workers; a disaggregated SUT
+      declares both
+    no-workers: no node type declares a model worker
 shared-path-resolution:
   title: Shared src/ and docs/ paths
   spec: §9.1

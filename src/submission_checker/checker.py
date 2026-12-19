@@ -20,10 +20,10 @@ from .messages import Invalid
 from .models import (
     AccuracyResult,
     CheckResult,
+    Deployment,
     DrafterBinding,
     ModelContext,
     ModelDir,
-    Parallelism,
     PointConfig,
     PointPower,
     PointResult,
@@ -42,6 +42,7 @@ from .models import (
 from .models import err as _err
 from .models import ok as _ok
 from .models import warn as _warn
+from .models.aggregate.deployment import read_deployment
 from .models.file.point_config import OFFLINE_DEDICATED
 from .models.file.system_power import AIR_COOLED_OVERHEAD, overhead_for_cooling
 from .models.loader import (
@@ -111,10 +112,12 @@ def _results_has_accuracy_scores(path: Path) -> bool:
 #: ``tps_utilization`` is a per-point quantity that §8.2 nonetheless places in the
 #: system description — worth raising with the WG, but not a submission defect.
 #:
-#: The parallelism fields vary by design: §8.1 calls each point's copy the
+#: The deployment fields vary by design: §8.1 calls each point's copy the
 #: "framework/parallelism/precision for this point", and §4.5.3's worked example (C.3)
-#: changes the replica size between points. ``config_summary`` concatenates them, and
-#: ``batch`` is tuned per concurrency like any other server setting.
+#: changes the worker size between points. §8.2 declares them per node type in
+#: ``serving_roles``, beside that node type's ``config_summary``; older bundles carry
+#: the retired SUT-wide parallelism fields at the top level. ``batch`` is tuned per
+#: concurrency like any other server setting.
 _PER_POINT_SYSTEM_DESC_FIELDS = frozenset(
     {
         "tps_utilization",
@@ -123,6 +126,7 @@ _PER_POINT_SYSTEM_DESC_FIELDS = frozenset(
         "expert_parallel",
         "data_parallel",
         "disaggregated",
+        "serving_roles",
         "batch",
         "config_summary",
         "config_summary_notes",
@@ -133,9 +137,6 @@ _PER_POINT_SYSTEM_DESC_FIELDS = frozenset(
 #: … RDI submissions MAY report normalized throughput but are not required to", and
 #: Serviced normalisation "will be introduced in a later version".
 _POWER_OPTIONAL_DIVISIONS = frozenset({"rdi", "serviced"})
-
-#: §8.2's parallelism fields, read per point for §4.5.3.
-_PARALLELISM_FIELDS = ("tensor_parallel", "pipeline_parallel", "expert_parallel", "data_parallel")
 
 
 @dataclass
@@ -185,8 +186,24 @@ class _SystemFacts:
 
 
 def _system_desc_identity(data: dict[str, object]) -> dict[str, object]:
-    """Strip the fields that legitimately vary between points of the same frontier."""
-    return {k: v for k, v in data.items() if k not in _PER_POINT_SYSTEM_DESC_FIELDS}
+    """Strip the fields that legitimately vary between points of the same frontier.
+
+    §8.2 declares ``serving_roles`` and ``config_summary`` inside ``node_types``, so
+    stripping top-level keys alone does not reach them: a frontier that tunes its
+    worker size per point — which §4.5.3's C.3 example does — would differ on
+    ``node_types`` and fail system-description-consistency. They are stripped at both
+    depths, so a bundle in either placement compares on the same identity.
+    """
+    identity = {k: v for k, v in data.items() if k not in _PER_POINT_SYSTEM_DESC_FIELDS}
+    node_types = identity.get("node_types")
+    if isinstance(node_types, list):
+        identity["node_types"] = [
+            {k: v for k, v in node.items() if k not in _PER_POINT_SYSTEM_DESC_FIELDS}
+            if isinstance(node, dict)
+            else node
+            for node in node_types
+        ]
+    return identity
 
 
 def _read_json(path: Path) -> dict[str, object] | None:
@@ -265,33 +282,24 @@ def _declared_tps_utilization(system_desc_path: Path) -> float | None:
     return None if data is None else _as_float(data.get("tps_utilization"))
 
 
-def _point_parallelism(system_desc_path: Path) -> Parallelism | None:
-    """A point's parallelism from its own ``system_desc.json``, or None if it declares none.
+def _point_deployment(system_desc_path: Path) -> tuple[Deployment | None, list[CheckResult]]:
+    """A point's deployment from its own ``system_desc.json``, and §9.1's "Serving roles".
 
-    §8.2 places the fields at the top level; the structured ``config_summary`` object
-    is read as a fallback. A field left out is 1 — §8.2 defines "TP=1 means no
-    partitioning" and likewise for the others — but a description with none of them
-    says nothing about its deployment, so it yields ``None`` rather than a guess.
+    §8.2 declares each node type's workers in ``serving_roles``; an older bundle's
+    retired top-level parallelism is still read, with a warning. A description that is
+    missing or unreadable is reported by the description's own rules, not here.
     """
     data = _read_json(system_desc_path)
     if data is None:
-        return None
-    summary = data.get("config_summary")
-    summary = summary if isinstance(summary, dict) else {}
-    values: dict[str, int] = {}
-    for name in _PARALLELISM_FIELDS:
-        value = data.get(name, summary.get(name))
-        if isinstance(value, int) and not isinstance(value, bool):
-            values[name] = value
-    if not values:
-        return None
-    # §8.2: "Indicates whether the system is disaggregated (disaggregated > 1)", while
-    # the model reads it as a bool; either spelling of "yes" counts.
-    flag = data.get("disaggregated", summary.get("disaggregated"))
-    disaggregated = flag is True or (
-        isinstance(flag, int) and not isinstance(flag, bool) and flag > 1
-    )
-    return Parallelism(**values, disaggregated=disaggregated)
+        return None, []
+    deployment, problems = read_deployment(data)
+    if problems:
+        return None, [_err("serving-roles", "fail", system_desc_path, problems="; ".join(problems))]
+    if deployment is None:
+        return None, [_warn("serving-roles", "absent", system_desc_path)]
+    if deployment.legacy:
+        return deployment, [_warn("serving-roles", "legacy", system_desc_path)]
+    return deployment, [_ok("serving-roles", "pass", system_desc_path, summary=deployment.summary)]
 
 
 def _resolve_submission_root(path: Path) -> Path:
@@ -1048,6 +1056,10 @@ class SubmissionChecker:
         point whose config and summary both loaded.
         """
         results: list[CheckResult] = []
+        deployment, deployment_results = _point_deployment(
+            point.point_dir / layout.SYSTEM_DESC_JSON
+        )
+        results.extend(deployment_results)
 
         if regions is not None:
             placement = RegionPlacement(
@@ -1084,7 +1096,8 @@ class SubmissionChecker:
             point_power = PointPower(
                 config=point.config,
                 power=power,
-                parallelism=_point_parallelism(point.point_dir / layout.SYSTEM_DESC_JSON),
+                deployment=deployment,
+                deployment_invalid=any(r.severity == Severity.ERROR for r in deployment_results),
                 system_tps=summary.system_tps,
                 stored_tps_per_kw=_as_float((summary.model_extra or {}).get("system_tps_per_kw")),
                 yaml_path=point.yaml_path,

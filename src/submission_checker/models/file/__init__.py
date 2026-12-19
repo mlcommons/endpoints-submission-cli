@@ -9,6 +9,7 @@ from .system import (
     DatasetAccuracyScores,
     Division,
     NodeType,
+    ServingRole,
     SystemAvailabilityStatus,
     SystemDescription,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "DatasetAccuracyScores",
     "Division",
     "NodeType",
+    "ServingRole",
     "SystemAvailabilityStatus",
     "PercentileStats",
     "PointConfig",

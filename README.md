@@ -412,21 +412,41 @@ nodes_used:
 ```
 
 Without `nodes_used` a point is normalised by the full provisioned power, which is also
-always the answer for a single node. Each point must also be **maximally engaged**: its
-own `system_desc.json` must run `DP = floor(A_provisioned / A_replica)` replicas, where
-`A_replica = TP × PP × EP`. A point that runs fewer declares why:
+always the answer for a single node. The accelerators a point engages come from its own
+`system_desc.json`, where §8.2 declares each node type's model workers by serving role
+(`aggregated`, or `prefill` and `decode`):
+
+```json
+"serving_roles": {
+  "prefill": { "worker_count": 2, "accelerators_per_worker": 1, "tensor_parallel": 1 },
+  "decode": { "worker_count": 35, "accelerators_per_worker": 2, "tensor_parallel": 2 }
+}
+```
+
+That node type engages `2 × 1 + 35 × 2 = 72` accelerators, so on 4-accelerator nodes it
+needs at least 18. The parallelism degrees are disclosure; the count comes from
+`worker_count × accelerators_per_worker`, because degrees overlap under DEP. Each point
+must also be **maximally engaged**: on each node type, the accelerators left over must be
+too few for another worker of any of its roles. A point that leaves room declares why:
 
 ```yaml
 dp_shortfall:
-  dp_actual: 3
-  dp_formula: 4
-  reason: "a fourth TP=16 replica needs one NVLink domain; the remaining 16 GPUs span two"
+  - system_node_ensemble_id: 0
+    accelerators_engaged: 48
+    accelerators_provisioned: 64
+    reason: "a third 24-GPU worker needs one NVLink domain; the remaining 16 GPUs span two"
 ```
+
+Older bundles that declare one SUT-wide `tensor_parallel` / `pipeline_parallel` /
+`expert_parallel` / `data_parallel` at the top level (or in a structured `config_summary`)
+are still checked, as `DP` workers of `TP × PP × EP` accelerators across the whole SUT, with
+a `serving-roles` warning. Their `dp_shortfall` may still use `dp_actual` and `dp_formula`.
 
 | Rule | Spec | Description |
 |------|------|-------------|
-| `nodes-used` | §4.5.3, §8.3 | Each entry names exactly one node set, `1 ≤ nodes ≤ N_s`, and the declared nodes hold the accelerators the point's parallelism engages (more than needed is a warning) |
-| `maximal-engagement` | §4.5.3 | `DP = floor(A_provisioned / A_replica)`, or a matching `dp_shortfall` (warned for peer review). Disaggregated serving is left to peer review |
+| `serving-roles` | §8.2, §9.1 | Every node type declares `serving_roles` (an empty object if it hosts no worker); roles are only `aggregated`, or `prefill` and `decode` with both present; `worker_count` and `accelerators_per_worker` are positive whole numbers; a node type's workers fit its `number_of_nodes × accelerators_per_node`. The retired top-level parallelism, or no declaration at all, is a warning |
+| `nodes-used` | §4.5.3, §8.3 | Each entry names exactly one node set, `1 ≤ nodes ≤ N_s`, and, per node type, the declared nodes hold the accelerators its workers engage (more than needed is a warning) |
+| `maximal-engagement` | §4.5.3 | Per node type, `A_provisioned_s − Σ worker_count × accelerators_per_worker` is less than its smallest worker, or a matching `dp_shortfall` (warned for peer review). Applies to disaggregated serving too; only an older bundle's top-level `disaggregated` flag is left to peer review |
 | `metric-consistency-tps-per-kw` | §4.5.3 | Stored `system_tps_per_kw` matches `system_tps / point_power_kw` |
 
 Choices the rules leave open, made here conservatively:
@@ -436,10 +456,13 @@ Choices the rules leave open, made here conservatively:
   is exactly §4.5.3's `provisioned_power_kw × (Y / N)`.
 - **Accelerators per node** come from the set's `accelerator.count_per_node`, or from
   §8.2's `node_types` where the set is on a published path and has no components block.
-- **Heterogeneous systems** declare parallelism for the whole system, so the checker
-  verifies only that the declared nodes together hold the engaged accelerators.
-- **`dp_shortfall` key names** (`dp_actual`, `dp_formula`, `reason`) are this checker's;
-  §8.3 lists the contents but not the names.
+- **A node type's workers run on the node sets with its `system_node_ensemble_id`.** An
+  older bundle's SUT-wide parallelism is checked against every set together.
+- **`dp_shortfall` key names** (`system_node_ensemble_id`, `accelerators_engaged`,
+  `accelerators_provisioned`, `reason`) are this checker's; §8.3 lists the contents but
+  not the names. A single entry may leave out `system_node_ensemble_id`.
+- **A missing `serving_roles` is a warning, not a rejection**, so bundles written before
+  §8.2 introduced it still check. Once one node type declares it, every node type must.
 
 ### Regions (§5)
 

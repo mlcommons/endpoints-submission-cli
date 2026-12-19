@@ -28,6 +28,7 @@ __all__ = [
     "DatasetAccuracyScores",
     "Division",
     "NodeType",
+    "ServingRole",
     "SystemAvailabilityStatus",
     "SystemDescription",
 ]
@@ -75,6 +76,47 @@ class AcceleratorInfo(BaseModel):
     accelerator_memory_type: str | None = None
     accelerator_interconnect: str | None = None
     accelerator_host_interconnect: str | None = None
+
+
+class ConfigSummary(BaseModel):
+    """Structured parallelism/config summary — the object form of ``config_summary``.
+
+    Moved here from the retired ``run_metadata.json`` model: policies PR #119 deleted
+    that file and §8.2 absorbed its fields into the system description.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    disaggregated: bool | None = None
+    expert_parallel: int | None = None
+    tensor_parallel: int | None = None
+    pipeline_parallel: int | None = None
+    data_parallel: int | None = None
+    batch: int | None = None
+
+
+#: ``config_summary`` accepts either the structured object or free-form prose.
+_ConfigSummaryStr = Annotated[str, StringConstraints(min_length=4)]
+
+
+class ServingRole(BaseModel):
+    """One serving role's workers on a node type — an entry of §8.2's ``serving_roles``.
+
+    ``worker_count × accelerators_per_worker`` is what §4.5.3 counts; the parallelism
+    degrees are disclosure, describing how one worker is partitioned. Their shape is
+    checked by §9.1's "Serving roles" row (``read_deployment``), not here, so that a
+    malformed role is reported as that rule rather than as an unparseable description.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    worker_count: Any = None
+    accelerators_per_worker: Any = None
+    tensor_parallel: Any = None
+    pipeline_parallel: Any = None
+    expert_parallel: Any = None
+    context_parallel: Any = None
+    data_parallel: Any = None
 
 
 class NodeType(BaseModel):
@@ -133,6 +175,13 @@ class NodeType(BaseModel):
             data = {**data, "accelerator_info": [flat]}
         return data
 
+    # §8.2 declares each node type's model workers per serving role (``aggregated``, or
+    # ``prefill`` and ``decode``), and that node type's ``config_summary`` beside them.
+    # Both vary per point. ``Any`` for the mapping too: a malformed one is §9.1's
+    # "Serving roles" failure, reported by ``read_deployment``.
+    serving_roles: dict[str, ServingRole] | Any = None
+    config_summary: ConfigSummary | _ConfigSummaryStr | None = None
+
     @model_validator(mode="after")
     def _require_core_or_vcpu_count(self) -> NodeType:
         """A node must disclose at least one of physical core count or vCPU count."""
@@ -140,26 +189,6 @@ class NodeType(BaseModel):
             raise Invalid("system-description-valid", "core-count-missing")
         return self
 
-
-class ConfigSummary(BaseModel):
-    """Structured parallelism/config summary — the object form of ``config_summary``.
-
-    Moved here from the retired ``run_metadata.json`` model: policies PR #119 deleted
-    that file and §8.2 absorbed its fields into the system description.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    disaggregated: bool | None = None
-    expert_parallel: int | None = None
-    tensor_parallel: int | None = None
-    pipeline_parallel: int | None = None
-    data_parallel: int | None = None
-    batch: int | None = None
-
-
-#: ``config_summary`` accepts either the structured object or free-form prose.
-_ConfigSummaryStr = Annotated[str, StringConstraints(min_length=4)]
 
 #: §8.2's availability field first, then the legacy spellings still read from older
 #: bundles: ``publication_status`` (written by earlier builds of this CLI) and
@@ -236,7 +265,9 @@ class SystemDescription(BaseModel):
 
     # Deployment configuration, absorbed into §8.2 when policies PR #119 removed
     # run_metadata.json. Optional for now: no submission in the corpus predates the
-    # move, so requiring them would reject every existing bundle.
+    # move, so requiring them would reject every existing bundle. The parallelism fields
+    # and ``disaggregated`` are retired: §8.2 now declares workers per node type in
+    # ``serving_roles``. Older bundles still carry them here, and they are still read.
     node_config: str | None = None
     config_summary: ConfigSummary | _ConfigSummaryStr | None = None
     config_summary_notes: str | None = None

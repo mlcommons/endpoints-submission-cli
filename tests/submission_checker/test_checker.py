@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 import yaml
 
 from submission_checker import layout
-from submission_checker.checker import SubmissionChecker
+from submission_checker.checker import SubmissionChecker, _system_desc_identity
 from submission_checker.messages import Invalid
 from submission_checker.models import CheckResult, Report, Severity
+from submission_checker.models.aggregate.deployment import read_deployment
 
 from .conftest import TEST_SUBMISSIONS
 
@@ -849,3 +851,188 @@ def test_fixture_error_profile(request, fixture_name, expected):
         f"{fixture_name}: unexpected {sorted(actual - expected)}, "
         f"missing {sorted(expected - actual)}"
     )
+
+
+def _node(ensemble: int = 0, nodes: int = 18, per_node: int = 4, **extra: Any) -> dict[str, Any]:
+    return {
+        "system_node_ensemble_id": ensemble,
+        "number_of_nodes": nodes,
+        "accelerator_info": [{"accelerators_per_node": per_node}],
+        **extra,
+    }
+
+
+def _role(workers: int, size: int, **parallelism: Any) -> dict[str, Any]:
+    return {"worker_count": workers, "accelerators_per_worker": size, **parallelism}
+
+
+@pytest.mark.unit
+class TestReadDeployment:
+    """§8.2's ``serving_roles``, read for §4.5.3's accounting and §9.1's "Serving roles"."""
+
+    def test_disaggregated_roles_share_a_node_type(self) -> None:
+        """§8.2.1's example: 2 × 1 prefill + 35 × 2 decode = 72 accelerators."""
+        roles = {
+            "prefill": _role(2, 1, tensor_parallel=1),
+            "decode": _role(35, 2, tensor_parallel=2),
+        }
+
+        deployment, problems = read_deployment({"node_types": [_node(serving_roles=roles)]})
+
+        assert problems == []
+        assert deployment is not None and not deployment.legacy
+        (group,) = deployment.groups
+        assert group.ensemble_id == 0
+        assert group.accelerators_used == 72
+        assert group.smallest_worker == 1
+        assert group.expression == "2 × 1 + 35 × 2"
+
+    def test_accounting_ignores_overlapping_parallelism(self) -> None:
+        """DEP: EP8 and DP8 span the same 8 accelerators; the declared size is what counts."""
+        roles = {"aggregated": _role(2, 8, expert_parallel=8, data_parallel=8)}
+
+        deployment, _ = read_deployment(
+            {"node_types": [_node(nodes=2, per_node=8, serving_roles=roles)]}
+        )
+
+        assert deployment is not None
+        assert deployment.groups[0].accelerators_used == 16
+
+    def test_roles_are_grouped_per_node_type(self) -> None:
+        data = {
+            "node_types": [
+                _node(0, nodes=2, per_node=8, serving_roles={"prefill": _role(4, 4)}),
+                _node(1, nodes=4, per_node=8, serving_roles={"decode": _role(8, 4)}),
+            ]
+        }
+
+        deployment, problems = read_deployment(data)
+
+        assert problems == []
+        assert deployment is not None
+        assert [(g.ensemble_id, g.accelerators_used) for g in deployment.groups] == [
+            (0, 16),
+            (1, 32),
+        ]
+
+    def test_a_worker_less_node_type_declares_an_empty_object(self) -> None:
+        data = {
+            "node_types": [
+                _node(0, serving_roles={"aggregated": _role(9, 8)}),
+                _node(1, per_node=0, serving_roles={}),
+            ]
+        }
+
+        deployment, problems = read_deployment(data)
+
+        assert problems == []
+        assert deployment is not None
+        assert [g.workers for g in deployment.groups][1] == ()
+
+    @pytest.mark.parametrize(
+        ("node_types", "fragment"),
+        [
+            (
+                [_node(serving_roles={"aggregated": _role(1, 8)}), _node(1)],
+                "declares no serving_roles",
+            ),
+            ([_node(serving_roles=[_role(1, 8)])], "must be an object keyed by role"),
+            (
+                [_node(serving_roles={"context": _role(1, 8)})],
+                "is not aggregated, prefill or decode",
+            ),
+            ([_node(serving_roles={"decode": 3})], "must be an object"),
+            ([_node(serving_roles={"aggregated": _role(0, 8)})], "worker_count must be"),
+            ([_node(serving_roles={"aggregated": {"worker_count": 1}})], "accelerators_per_worker"),
+            (
+                [_node(serving_roles={"aggregated": _role(1, 8, tensor_parallel=0)})],
+                "tensor_parallel must be a positive whole number",
+            ),
+            (
+                [_node(serving_roles={"aggregated": _role(1, 8), "decode": _role(1, 8)})],
+                "both aggregated and disaggregated",
+            ),
+            ([_node(serving_roles={"prefill": _role(1, 8)})], "no decode workers"),
+            ([_node(serving_roles={"aggregated": _role(37, 2)})], "= 74 accelerators, more than"),
+            ([_node(serving_roles={})], "no node type declares a model worker"),
+        ],
+    )
+    def test_rejected(self, node_types: list[dict[str, Any]], fragment: str) -> None:
+        deployment, problems = read_deployment({"node_types": node_types})
+
+        assert deployment is None
+        assert any(fragment in p for p in problems), problems
+
+    def test_top_level_placement_is_read_as_one_sut_wide_role(self) -> None:
+        """The retired fields: DP workers of TP × PP × EP accelerators, the old arithmetic."""
+        deployment, problems = read_deployment(
+            {"node_types": [_node()], "tensor_parallel": 8, "data_parallel": 2}
+        )
+
+        assert problems == []
+        assert deployment is not None and deployment.legacy
+        (group,) = deployment.groups
+        assert group.ensemble_id is None
+        assert (group.workers[0].worker_count, group.workers[0].accelerators_per_worker) == (2, 8)
+
+    def test_config_summary_is_still_the_last_fallback(self) -> None:
+        deployment, _ = read_deployment({"config_summary": {"tensor_parallel": 4}})
+
+        assert deployment is not None
+        assert deployment.groups[0].accelerators_used == 4
+
+    def test_legacy_disaggregated_has_no_groups(self) -> None:
+        deployment, _ = read_deployment({"tensor_parallel": 4, "disaggregated": True})
+
+        assert deployment is not None
+        assert deployment.disaggregated and deployment.groups == ()
+
+    def test_serving_roles_win_over_the_top_level(self) -> None:
+        data = {
+            "tensor_parallel": 2,
+            "node_types": [_node(serving_roles={"aggregated": _role(9, 8)})],
+        }
+
+        deployment, _ = read_deployment(data)
+
+        assert deployment is not None and not deployment.legacy
+        assert deployment.groups[0].accelerators_used == 72
+
+    def test_declaring_nothing_is_none(self) -> None:
+        assert read_deployment({"node_types": [_node()]}) == (None, [])
+
+
+@pytest.mark.unit
+class TestSystemDescIdentity:
+    """Per-point fields are stripped at both depths, so §8.5's cross-point comparison
+    does not fire on a frontier that tunes its worker size per point.
+    """
+
+    def test_node_types_serving_roles_are_not_part_of_identity(self) -> None:
+        a = {"system_name": "s", "node_types": [{"host_networking": "eth", "serving_roles": {}}]}
+        b = {
+            "system_name": "s",
+            "node_types": [
+                {"host_networking": "eth", "serving_roles": {"aggregated": _role(1, 8)}}
+            ],
+        }
+
+        assert _system_desc_identity(a) == _system_desc_identity(b)
+
+    def test_node_types_config_summary_is_not_part_of_identity(self) -> None:
+        a = {"node_types": [{"cooling": "air", "config_summary": "TP=4"}]}
+        b = {"node_types": [{"cooling": "air", "config_summary": "TP=8"}]}
+
+        assert _system_desc_identity(a) == _system_desc_identity(b)
+
+    def test_real_hardware_differences_still_count(self) -> None:
+        a = {"node_types": [{"cooling": "air", "serving_roles": {}}]}
+        b = {"node_types": [{"cooling": "liquid", "serving_roles": {}}]}
+
+        assert _system_desc_identity(a) != _system_desc_identity(b)
+
+    def test_a_malformed_node_types_is_passed_through(self) -> None:
+        """The identity helper must not be the thing that raises on bad input."""
+        data = {"node_types": ["not-an-object"]}
+
+        assert _system_desc_identity(data) == data

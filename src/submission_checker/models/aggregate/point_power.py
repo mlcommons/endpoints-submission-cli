@@ -1,60 +1,36 @@
 """Per-point power normalisation — §4.5.3 and its three §9.1 rows.
 
 Provisioned power is a property of the system (``system_power.json``); what varies
-per point is how much of it the point *engages*. Three §9.1 rows follow:
+per point is how much of it the point *engages*, counted from the workers its own
+``system_desc.json`` declares in ``serving_roles`` (§8.2). Three §9.1 rows follow:
 
 - **Per-point node declaration** — a point's ``nodes_used`` names node sets that exist,
-  stays within each set's provisioned ``N_s``, and covers the accelerators the point's
-  parallelism engages.
-- **Maximal engagement** — the point replicates data-parallel until no further
-  replica fits, ``DP = floor(A_provisioned / A_replica)``, or declares why not.
+  stays within each set's provisioned ``N_s``, and, per node type, holds the
+  ``Σ worker_count × accelerators_per_worker`` its workers engage.
+- **Maximal engagement** — per node type, the accelerators left over are too few for
+  another worker, ``A_provisioned_s − accelerators_used_s < A_worker_s``, or the point
+  declares why not.
 - **Per-point denominator** — ``system_tps_per_kw = system_tps / point_power_kw``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr, model_validator
 
 from ...messages import fragment
-from ..file.point_config import PointConfig
-from ..file.system_power import PowerComputation
+from ..file.point_config import DpShortfall, PointConfig
+from ..file.system_power import PowerComputation, SetPower
 from ..results import CheckResult, err, ok, warn
+from .deployment import Deployment, NodeTypeWorkers
 
-__all__ = ["Parallelism", "PointPower"]
+__all__ = ["PointPower"]
 
 #: Relative tolerance for a stored ``system_tps_per_kw``. §4.5.2 reports it to one
 #: decimal place, which this comfortably absorbs at any realistic magnitude.
 _TPS_PER_KW_TOLERANCE = 0.01
-
-
-@dataclass(frozen=True)
-class Parallelism:
-    """A point's parallelism configuration, from its own ``system_desc.json`` (§8.2).
-
-    §8.1 places ``system_desc.json`` in each point directory as the "framework /
-    parallelism / precision for this point", and §4.5.3's worked example (C.3) changes
-    the replica size from point to point, so it is read per point, not per frontier.
-    """
-
-    tensor_parallel: int = 1
-    pipeline_parallel: int = 1
-    expert_parallel: int = 1
-    data_parallel: int = 1
-    disaggregated: bool = False
-
-    @property
-    def replica(self) -> int:
-        """§4.5.3's ``A_replica = TP × PP × EP``."""
-        return self.tensor_parallel * self.pipeline_parallel * self.expert_parallel
-
-    @property
-    def accelerators_used(self) -> int:
-        """§4.5.3's ``accelerators_used = DP × A_replica``."""
-        return self.data_parallel * self.replica
 
 
 class PointPower(BaseModel):
@@ -67,19 +43,49 @@ class PointPower(BaseModel):
 
     config: PointConfig
     power: PowerComputation
-    #: ``None`` where the point's description declares no parallelism at all.
-    parallelism: Parallelism | None
+    #: ``None`` where the point's description declares no deployment, or declares it
+    #: wrongly (which §9.1's "Serving roles" row reports).
+    deployment: Deployment | None
+    #: The description declared ``serving_roles`` wrongly; §9.1's "Serving roles" row
+    #: already rejects it, so engagement is not reported as merely undeclared.
+    deployment_invalid: bool = False
     system_tps: float
     stored_tps_per_kw: float | None
     yaml_path: Path
     summary_path: Path
 
+    def _sets_for(self, group: NodeTypeWorkers) -> list[SetPower]:
+        """The node sets a group of workers runs on.
+
+        A node type's workers run on the sets describing that node type; an older
+        bundle's SUT-wide declaration is accounted against every set together.
+        """
+        if group.ensemble_id is None:
+            return list(self.power.sets)
+        return [s for s in self.power.sets if s.system_node_ensemble_id == group.ensemble_id]
+
     @property
-    def _a_provisioned(self) -> int | None:
-        """``A_provisioned``: Σ N_s × accelerators per node, if every set states it."""
-        if any(s.accelerators_per_node is None for s in self.power.sets):
+    def _groups(self) -> tuple[NodeTypeWorkers, ...]:
+        """The groups that host workers; a worker-less node type has nothing to check."""
+        if self.deployment is None:
+            return ()
+        return tuple(g for g in self.deployment.groups if g.workers)
+
+    def _shortfall_for(self, group: NodeTypeWorkers) -> DpShortfall | None:
+        """The ``dp_shortfall`` entry for *group*.
+
+        That is the entry naming its node type, or else a sole entry naming none.
+        """
+        declared = self.config.dp_shortfall
+        if declared is None:
             return None
-        return sum(s.nodes_provisioned * (s.accelerators_per_node or 0) for s in self.power.sets)
+        entries = declared if isinstance(declared, list) else [declared]
+        named = [e for e in entries if e.system_node_ensemble_id == group.ensemble_id]
+        if named:
+            return named[0]
+        if len(entries) == 1 and entries[0].system_node_ensemble_id is None:
+            return entries[0]
+        return None
 
     @model_validator(mode="after")
     def _check_nodes_used(self) -> PointPower:
@@ -143,122 +149,119 @@ class PointPower(BaseModel):
         return self
 
     def _capacity_problems(self, by_set: dict[int, int]) -> list[str]:
-        """The declared nodes must hold every accelerator the parallelism engages.
+        """The declared nodes must hold every accelerator each node type's workers engage.
 
-        §4.5.3 sets ``Y_s = ceil(accelerators_used_s / accelerators_per_node_s)``, but a
-        point's parallelism is declared for the whole system, so for a heterogeneous
-        system the split across sets is not knowable. What is checkable for any number
-        of sets is that the declared nodes *hold* the engaged accelerators — fewer
-        understates the deployment, which §4.5.3 calls a misrepresentation. Declaring
-        more than needed only overstates the denominator, so it is a warning.
+        §4.5.3: for each node type, ``nodes_used`` is at least
+        ``ceil(accelerators_used_s / accelerators_per_node_s)`` — fewer understates the
+        deployment, which §4.5.3 calls a misrepresentation. Declaring more than needed
+        only overstates the denominator, so it is a warning. An older bundle's SUT-wide
+        declaration is checked against every set together.
         """
-        para = self.parallelism
-        if para is None or para.disaggregated:
-            return []
-        if any(s.accelerators_per_node is None for s in self.power.sets):
-            return []
-        engaged = {
-            s.node_set_id: by_set.get(s.node_set_id, s.nodes_provisioned) for s in self.power.sets
-        }
-        capacity = sum(
-            engaged[s.node_set_id] * (s.accelerators_per_node or 0) for s in self.power.sets
-        )
-        used = para.accelerators_used
-        if capacity < used:
-            return [
-                fragment(
-                    "nodes-used",
-                    "capacity-short",
-                    capacity=capacity,
-                    dp=para.data_parallel,
-                    replica=para.replica,
-                    used=used,
+        problems: list[str] = []
+        for group in self._groups:
+            sets = self._sets_for(group)
+            if not sets or any(s.accelerators_per_node is None for s in sets):
+                continue
+            engaged = {s.node_set_id: by_set.get(s.node_set_id, s.nodes_provisioned) for s in sets}
+            capacity = sum(engaged[s.node_set_id] * (s.accelerators_per_node or 0) for s in sets)
+            used = group.accelerators_used
+            if capacity < used:
+                problems.append(
+                    fragment(
+                        "nodes-used",
+                        "capacity-short",
+                        where=group.where,
+                        capacity=capacity,
+                        expression=group.expression,
+                        used=used,
+                    )
                 )
+                continue
+            spare = [
+                s
+                for s in sets
+                if engaged[s.node_set_id] > 0 and capacity - (s.accelerators_per_node or 0) >= used
             ]
-        spare = [
-            s
-            for s in self.power.sets
-            if engaged[s.node_set_id] > 0 and capacity - (s.accelerators_per_node or 0) >= used
-        ]
-        if spare:
-            if len(self.power.sets) == 1:
-                needed = ceil(used / (spare[0].accelerators_per_node or 1))
+            if not spare:
+                continue
+            if len(sets) == 1:
                 detail = fragment(
                     "nodes-used",
                     "nodes-needed",
+                    where=group.where,
                     used=used,
                     per_node=spare[0].accelerators_per_node,
-                    needed=needed,
+                    needed=ceil(used / (spare[0].accelerators_per_node or 1)),
                 )
             else:
-                detail = fragment("nodes-used", "fewer-nodes", used=used)
+                detail = fragment("nodes-used", "fewer-nodes", where=group.where, used=used)
             self._check_results.append(warn("nodes-used", "warn", self.yaml_path, detail=detail))
-        return []
+        return problems
 
     @model_validator(mode="after")
     def _check_maximal_engagement(self) -> PointPower:
-        """§9.1 "Maximal engagement": ``DP = floor(A_provisioned / A_replica)``."""
-        para = self.parallelism
+        """§9.1 "Maximal engagement": per node type, no room for another worker."""
         label = f"Point {self.config.concurrency}"
-        if para is None:
-            self._check_results.append(
-                warn("maximal-engagement", "warn", self.yaml_path, label=label)
-            )
+        if self.deployment is None:
+            if not self.deployment_invalid:
+                self._check_results.append(
+                    warn("maximal-engagement", "warn", self.yaml_path, label=label)
+                )
             return self
-        if para.disaggregated:
-            # TP × PP × EP is one replica's footprint only where prefill and decode share
-            # it; for a disaggregated deployment the rules do not say what A_replica is.
+        if self.deployment.disaggregated:
             self._check_results.append(
                 warn("maximal-engagement", "warn-2", self.yaml_path, label=label)
             )
             return self
-        a_prov = self._a_provisioned
-        if a_prov is None:
-            self._check_results.append(
-                warn("maximal-engagement", "warn-3", self.yaml_path, label=label)
-            )
-            return self
+        for group in self._groups:
+            self._check_group_engagement(label, group)
+        return self
 
-        a_replica = para.replica
-        dp = para.data_parallel
-        if a_replica < 1 or dp < 1:
+    def _check_group_engagement(self, label: str, group: NodeTypeWorkers) -> None:
+        where = group.where
+        sets = self._sets_for(group)
+        if not sets:
             self._check_results.append(
-                err("maximal-engagement", "fail", self.yaml_path, label=label)
+                warn("maximal-engagement", "no-set", self.yaml_path, label=label, where=where)
             )
-            return self
-        dp_max = a_prov // a_replica
-        formula = f"floor({a_prov} / {a_replica}) = {dp_max}"
-        shortfall = self.config.dp_shortfall
+            return
+        if any(s.accelerators_per_node is None for s in sets):
+            self._check_results.append(
+                warn("maximal-engagement", "warn-3", self.yaml_path, label=label, where=where)
+            )
+            return
+        if any(w.worker_count < 1 or w.accelerators_per_worker < 1 for w in group.workers):
+            # Only an older bundle's top-level fields reach here; serving_roles that are
+            # not positive are rejected by §9.1's "Serving roles" row instead.
+            self._check_results.append(
+                err("maximal-engagement", "fail", self.yaml_path, label=label, where=where)
+            )
+            return
 
-        if dp > dp_max:
+        a_prov = sum(s.nodes_provisioned * (s.accelerators_per_node or 0) for s in sets)
+        used = group.accelerators_used
+        spare = a_prov - used
+        shortfall = self._shortfall_for(group)
+        engagement = {
+            "label": label,
+            "where": where,
+            "expression": group.expression,
+            "used": used,
+            "a_prov": a_prov,
+        }
+
+        if used > a_prov:
             self._check_results.append(
-                err(
-                    "maximal-engagement",
-                    "fail-2",
-                    self.yaml_path,
-                    label=label,
-                    dp=dp,
-                    a_replica=a_replica,
-                    value=dp * a_replica,
-                    a_prov=a_prov,
-                    formula=formula,
-                )
+                err("maximal-engagement", "fail-2", self.yaml_path, **engagement)
             )
-        elif dp == dp_max:
-            engagement = {
-                "label": label,
-                "dp": dp,
-                "formula": formula,
-                "engaged": dp * a_replica,
-                "a_prov": a_prov,
-            }
+        elif spare < group.smallest_worker:
             if shortfall is not None:
                 self._check_results.append(
                     warn("maximal-engagement", "shortfall-unneeded", self.yaml_path, **engagement)
                 )
             else:
                 self._check_results.append(
-                    ok("maximal-engagement", "pass", self.yaml_path, **engagement)
+                    ok("maximal-engagement", "pass", self.yaml_path, spare=spare, **engagement)
                 )
         elif shortfall is None:
             self._check_results.append(
@@ -266,22 +269,22 @@ class PointPower(BaseModel):
                     "maximal-engagement",
                     "fail-3",
                     self.yaml_path,
-                    label=label,
-                    dp=dp,
-                    formula=formula,
+                    spare=spare,
+                    smallest=group.smallest_worker,
+                    **engagement,
                 )
             )
-        elif shortfall.dp_actual != dp or shortfall.dp_formula != dp_max:
+        elif not self._shortfall_matches(shortfall, group, used, a_prov):
             self._check_results.append(
                 err(
                     "maximal-engagement",
                     "fail-4",
                     self.yaml_path,
                     label=label,
-                    dp_actual=shortfall.dp_actual,
-                    dp_formula=shortfall.dp_formula,
-                    dp=dp,
-                    formula=formula,
+                    where=where,
+                    declared=self._shortfall_declares(shortfall),
+                    used=used,
+                    a_prov=a_prov,
                 )
             )
         else:
@@ -291,12 +294,52 @@ class PointPower(BaseModel):
                     "warn-5",
                     self.yaml_path,
                     label=label,
-                    dp=dp,
-                    formula=formula,
+                    where=where,
+                    used=used,
+                    a_prov=a_prov,
                     reason=shortfall.reason,
                 )
             )
-        return self
+
+    @staticmethod
+    def _shortfall_matches(
+        shortfall: DpShortfall, group: NodeTypeWorkers, used: int, a_prov: int
+    ) -> bool:
+        """A ``dp_shortfall`` must state the point's own figures.
+
+        §8.3 asks for the accelerators engaged and provisioned. The older form, a
+        ``DP`` actually run and the ``DP`` the formula gives, still matches a single role.
+        """
+        if shortfall.states_accelerators:
+            return (
+                shortfall.accelerators_engaged == used
+                and shortfall.accelerators_provisioned == a_prov
+            )
+        if shortfall.dp_actual is not None and len(group.workers) == 1:
+            worker = group.workers[0]
+            return (
+                shortfall.dp_actual == worker.worker_count
+                and shortfall.dp_formula == a_prov // worker.accelerators_per_worker
+            )
+        return False
+
+    @staticmethod
+    def _shortfall_declares(shortfall: DpShortfall) -> str:
+        if shortfall.states_accelerators:
+            return fragment(
+                "maximal-engagement",
+                "declared-engaged",
+                engaged=shortfall.accelerators_engaged,
+                provisioned=shortfall.accelerators_provisioned,
+            )
+        if shortfall.dp_actual is not None:
+            return fragment(
+                "maximal-engagement",
+                "declared-dp",
+                dp_actual=shortfall.dp_actual,
+                dp_formula=shortfall.dp_formula,
+            )
+        return fragment("maximal-engagement", "declared-nothing")
 
     @model_validator(mode="after")
     def _check_tps_per_kw(self) -> PointPower:
